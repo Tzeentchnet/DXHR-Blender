@@ -26,6 +26,7 @@ class DecodedChannel:
     rot_quats: np.ndarray  # shape (key_count, 4) as (w, x, y, z)
     trans: np.ndarray      # shape (key_count, 3)
     has_trans: bool
+    trans_mask: int = 0    # 3-bit mask: bit 0=X, bit 1=Y, bit 2=Z
 
 
 @dataclass
@@ -152,7 +153,8 @@ def decode_anim_fragment(anim_ref: Reference) -> DecodedAnimation | None:
             mask = _U16(masks_buf, masks_off + 2 * i)[0] & 0xFF
             rot = np.zeros((1, 3), dtype=np.float32)
             trans = np.zeros((1, 3), dtype=np.float32)
-            has_trans = bool(mask & 0x70)
+            trans_mask = (mask >> 4) & 0x7
+            has_trans = bool(trans_mask)
 
             comp_idx = 0
             while mask:
@@ -174,6 +176,7 @@ def decode_anim_fragment(anim_ref: Reference) -> DecodedAnimation | None:
                     rot_quats=_quat_log_to_wxyz(rot),
                     trans=trans,
                     has_trans=has_trans,
+                    trans_mask=trans_mask,
                 )
             )
     else:
@@ -190,7 +193,8 @@ def decode_anim_fragment(anim_ref: Reference) -> DecodedAnimation | None:
 
             rot = np.zeros((key_count, 3), dtype=np.float32)
             trans = np.zeros((key_count, 3), dtype=np.float32)
-            has_trans = bool(mask & 0x70)
+            trans_mask = (mask >> 4) & 0x7
+            has_trans = bool(trans_mask)
 
             comp_idx = 0
             while mask:
@@ -237,6 +241,7 @@ def decode_anim_fragment(anim_ref: Reference) -> DecodedAnimation | None:
                         len_off += 5 + (num_entries | 1)
                     else:  # zero
                         vals = np.zeros(key_count, dtype=np.float32)
+                        len_off += 2
 
                     if comp_idx < 3:
                         rot[:, comp_idx] = vals
@@ -252,6 +257,7 @@ def decode_anim_fragment(anim_ref: Reference) -> DecodedAnimation | None:
                     rot_quats=_quat_log_to_wxyz(rot),
                     trans=trans,
                     has_trans=has_trans,
+                    trans_mask=trans_mask,
                 )
             )
 
@@ -336,14 +342,21 @@ def apply_animation_to_armature(
             fc.update()
 
         if ch.has_trans:
+            tmask = ch.trans_mask if ch.trans_mask else 0x7
             loc_basis = np.empty((anim.key_count, 3), dtype=np.float32)
             for k in range(anim.key_count):
-                t_scaled = Vector((
-                    ch.trans[k, 0] * scale,
-                    ch.trans[k, 1] * scale,
-                    ch.trans[k, 2] * scale,
-                ))
-                delta = t_scaled if anim.has_subtracted_frame else (t_scaled - piv)
+                if anim.has_subtracted_frame:
+                    delta = Vector((
+                        ch.trans[k, 0] * scale if (tmask & 1) else 0.0,
+                        ch.trans[k, 1] * scale if (tmask & 2) else 0.0,
+                        ch.trans[k, 2] * scale if (tmask & 4) else 0.0,
+                    ))
+                else:
+                    delta = Vector((
+                        (ch.trans[k, 0] * scale - piv[0]) if (tmask & 1) else 0.0,
+                        (ch.trans[k, 1] * scale - piv[1]) if (tmask & 2) else 0.0,
+                        (ch.trans[k, 2] * scale - piv[2]) if (tmask & 4) else 0.0,
+                    ))
                 lb = rest_inv3 @ delta
                 loc_basis[k] = (lb.x, lb.y, lb.z)
 
