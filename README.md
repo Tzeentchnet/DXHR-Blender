@@ -12,7 +12,7 @@ A Blender 5.2+ add-on / extension to import **Deus Ex: Human Revolution (Directo
 - **3D View BIGFILE Browser**: Searchable sidebar panel (`View3D > N-Panel > DXHR`) backed by the Director's Cut filelist, with Levels / Characters & Objects / IMF Props / Animations categories. DRMs with nothing importable (shader libraries, cinematic streams, credits images, database tables) are hidden unless the eye toggle is on. The classification comes from `io_scene_dxhr/data/drm_index_dc.txt.gz`, regenerated with `python docs/build_drm_index.py <game dir>`.
 
 ## Installation (Blender 5.2)
-1. Install `dist/io_scene_dxhr-1.0.3.zip` via **Edit > Preferences > Get Extensions > Install from Disk...** (or drag the zip into Blender). To rebuild it: `blender --command extension build --source-dir io_scene_dxhr --output-dir dist`.
+1. Install `dist/io_scene_dxhr-1.0.4.zip` via **Edit > Preferences > Get Extensions > Install from Disk...** (or drag the zip into Blender). To rebuild it: `blender --command extension build --source-dir io_scene_dxhr --output-dir dist`.
 2. Enable **Deus Ex: Human Revolution Importer** and set **DXHR Game Directory** to your installation folder containing `BIGFILE.000` (or an unpacked `pc-w/` folder). Left empty, the addon uses a Steam install it finds automatically (the magnifier button next to the field fills it in).
 3. Use **File > Import > Deus Ex: HR ...** or the **DXHR** sidebar tab in the 3D Viewport.
 
