@@ -550,13 +550,71 @@ def _import_candidates(
         if len(actions) >= max_anims:
             break
 
+    if actions:
+        # The Dope Sheet's "Only Show Selected" filter (on by default in the
+        # Animation workspace) hides channels of unselected bones, which would
+        # make every imported key invisible.
+        for pb in armature_obj.pose.bones:
+            pb.select = True
     if assigned is not None:
-        scene = bpy.context.scene
-        start, end = assigned.frame_range
-        scene.frame_start = int(round(start))
-        scene.frame_end = max(int(round(end)), scene.frame_start)
-        scene.frame_current = scene.frame_start
+        _set_scene_range(bpy.context.scene, assigned)
+        bpy.context.scene.frame_current = bpy.context.scene.frame_start
     return actions
+
+
+def _set_scene_range(scene: bpy.types.Scene, action: bpy.types.Action) -> None:
+    start, end = action.frame_range
+    start_i = int(round(start))
+    end_i = max(int(round(end)), start_i)
+    if scene.frame_start != start_i or scene.frame_end != end_i:
+        scene.frame_start = start_i
+        scene.frame_end = end_i
+
+
+def _on_action_changed() -> None:
+    """Follow the active DXHR armature's action with the scene frame range.
+
+    Switching clips in the Action Editor otherwise keeps the previous clip's
+    range, so playback loops at the wrong frame.
+    """
+    context = bpy.context
+    scene = getattr(context, "scene", None)
+    view_layer = getattr(context, "view_layer", None)
+    obj = view_layer.objects.active if view_layer is not None else None
+    if scene is None or obj is None or obj.type != "ARMATURE" or obj.animation_data is None:
+        return
+    action = obj.animation_data.action
+    if action is not None and "dxhr_anim_id" in action:
+        _set_scene_range(scene, action)
+
+
+_MSGBUS_OWNER = object()
+
+
+def _subscribe_action_changes() -> None:
+    bpy.msgbus.clear_by_owner(_MSGBUS_OWNER)
+    # The Action Editor's action selector writes AnimData.action directly.
+    bpy.msgbus.subscribe_rna(
+        key=(bpy.types.AnimData, "action"), owner=_MSGBUS_OWNER, args=(), notify=_on_action_changed
+    )
+
+
+@bpy.app.handlers.persistent
+def _on_load_post(*_args) -> None:
+    # Message bus subscriptions are dropped when a file is loaded.
+    _subscribe_action_changes()
+
+
+def register_action_range_sync() -> None:
+    _subscribe_action_changes()
+    if _on_load_post not in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.append(_on_load_post)
+
+
+def unregister_action_range_sync() -> None:
+    if _on_load_post in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(_on_load_post)
+    bpy.msgbus.clear_by_owner(_MSGBUS_OWNER)
 
 
 def import_animations_from_db(
