@@ -428,8 +428,7 @@ def read_rendermodel(
             if (
                 armature_object is not None
                 and n_bones > 0
-                and "SkinWeights" in layout
-                and "SkinIndices" in layout
+                and ("SkinIndices" in layout or n_bones == 1)
             ):
                 bone_indices = [
                     _U32(data, o_bone_idxs + 4 * k)[0] for k in range(n_bones)
@@ -437,25 +436,46 @@ def read_rendermodel(
                 vgroups = [
                     mobj.vertex_groups.new(name=f"bone{bi}") for bi in bone_indices
                 ]
-                weights = _read_attr_numpy(raw_verts, *layout["SkinWeights"])
-                sk_idx = _read_attr_numpy(raw_verts, *layout["SkinIndices"])
+                if "SkinWeights" in layout and "SkinIndices" in layout:
+                    weights = _read_attr_numpy(raw_verts, *layout["SkinWeights"])
+                    sk_idx = _read_attr_numpy(raw_verts, *layout["SkinIndices"])
 
-                # Determine whether 4th weight channel carries valid skinning weight
-                n_comp = 4 if (weights.shape[1] >= 4 and np.any(weights[:, 3] > 0.001) and np.max(sk_idx[:, 3]) < n_bones) else 3
-                for c in range(n_comp):
-                    w_col = weights[:, c]
-                    idx_col = sk_idx[:, c]
-                    nz_mask = (w_col > 1e-4) & (idx_col >= 0) & (idx_col < n_bones)
-                    nz_verts = np.nonzero(nz_mask)[0]
-                    if nz_verts.size == 0:
-                        continue
-                    # Group by local bone index to batch vertex_group.add calls
-                    local_bis = idx_col[nz_verts]
+                    # Determine whether 4th weight channel carries valid skinning weight
+                    n_comp = (
+                        4
+                        if (
+                            weights.shape[1] >= 4
+                            and np.any(weights[:, 3] > 0.001)
+                            and np.max(sk_idx[:, 3]) < n_bones
+                        )
+                        else 3
+                    )
+                    for c in range(n_comp):
+                        w_col = weights[:, c]
+                        idx_col = sk_idx[:, c]
+                        nz_mask = (w_col > 1e-4) & (idx_col >= 0) & (idx_col < n_bones)
+                        nz_verts = np.nonzero(nz_mask)[0]
+                        if nz_verts.size == 0:
+                            continue
+                        # Group by local bone index to batch vertex_group.add calls
+                        local_bis = idx_col[nz_verts]
+                        for local_bi in np.unique(local_bis):
+                            vg = vgroups[int(local_bi)]
+                            sel = nz_verts[local_bis == local_bi]
+                            for vi, wv in zip(sel.tolist(), w_col[sel].tolist()):
+                                vg.add((vi,), wv, "ADD")
+                elif "SkinIndices" in layout:
+                    # Rigid per-vertex skinning: SkinIndices without SkinWeights
+                    sk_idx = _read_attr_numpy(raw_verts, *layout["SkinIndices"])[:, 0]
+                    valid_mask = (sk_idx >= 0) & (sk_idx < n_bones)
+                    valid_verts = np.nonzero(valid_mask)[0]
+                    local_bis = sk_idx[valid_verts]
                     for local_bi in np.unique(local_bis):
                         vg = vgroups[int(local_bi)]
-                        sel = nz_verts[local_bis == local_bi]
-                        for vi, wv in zip(sel.tolist(), w_col[sel].tolist()):
-                            vg.add((vi,), wv, "ADD")
+                        sel = valid_verts[local_bis == local_bi]
+                        vg.add(sel.tolist(), 1.0, "REPLACE")
+                else:
+                    vgroups[0].add(list(range(n_vertices)), 1.0, "REPLACE")
 
                 mobj.parent = armature_object
                 mod = mobj.modifiers.new(name="Armature", type="ARMATURE")

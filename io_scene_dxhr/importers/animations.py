@@ -27,6 +27,7 @@ class DecodedChannel:
     trans: np.ndarray      # shape (key_count, 3)
     has_trans: bool
     trans_mask: int = 0    # 3-bit mask: bit 0=X, bit 1=Y, bit 2=Z
+    has_rot: bool = True
 
 
 @dataclass
@@ -153,6 +154,8 @@ def decode_anim_fragment(anim_ref: Reference) -> DecodedAnimation | None:
             mask = _U16(masks_buf, masks_off + 2 * i)[0] & 0xFF
             rot = np.zeros((1, 3), dtype=np.float32)
             trans = np.zeros((1, 3), dtype=np.float32)
+            rot_mask = mask & 0x7
+            has_rot = bool(rot_mask)
             trans_mask = (mask >> 4) & 0x7
             has_trans = bool(trans_mask)
 
@@ -177,6 +180,7 @@ def decode_anim_fragment(anim_ref: Reference) -> DecodedAnimation | None:
                     trans=trans,
                     has_trans=has_trans,
                     trans_mask=trans_mask,
+                    has_rot=has_rot,
                 )
             )
     else:
@@ -193,6 +197,8 @@ def decode_anim_fragment(anim_ref: Reference) -> DecodedAnimation | None:
 
             rot = np.zeros((key_count, 3), dtype=np.float32)
             trans = np.zeros((key_count, 3), dtype=np.float32)
+            rot_mask = mask & 0x7
+            has_rot = bool(rot_mask)
             trans_mask = (mask >> 4) & 0x7
             has_trans = bool(trans_mask)
 
@@ -258,6 +264,7 @@ def decode_anim_fragment(anim_ref: Reference) -> DecodedAnimation | None:
                     trans=trans,
                     has_trans=has_trans,
                     trans_mask=trans_mask,
+                    has_rot=has_rot,
                 )
             )
 
@@ -460,7 +467,7 @@ def _find_animation_drms(
 
 
 def _anim_matches_armature(armature_obj: bpy.types.Object, anim: DecodedAnimation) -> bool:
-    """Return True if at least one decoded animation channel matches the armature's bone IDs."""
+    """Return True if the decoded animation targets this armature with non-empty motion."""
     arm_bone_ids = {
         int(b.get("dxhr_bone_id", -1))
         for b in armature_obj.data.bones
@@ -468,7 +475,26 @@ def _anim_matches_armature(armature_obj: bpy.types.Object, anim: DecodedAnimatio
     }
     if not arm_bone_ids:
         return True
-    return any(ch.bone_id in arm_bone_ids for ch in anim.channels)
+
+    matched = [ch for ch in anim.channels if ch.bone_id in arm_bone_ids]
+    if not matched:
+        return False
+    if not any(ch.has_rot or ch.has_trans for ch in matched):
+        return False
+
+    n_arm = len(arm_bone_ids)
+    n_anim = len(anim.channels)
+    n_match = len(matched)
+    if n_arm > 1 and n_anim > 1:
+        if n_match < 2:
+            return False
+        if (n_match / n_anim) < 0.5 and (n_match / n_arm) < 0.5:
+            return False
+    elif n_arm == 1 and n_anim > 1:
+        if (n_match / n_anim) < 0.5:
+            return False
+
+    return True
 
 
 def import_animations_from_db(
@@ -538,18 +564,26 @@ def import_animations_from_file(
 
     base = os.path.splitext(os.path.basename(filepath))[0]
     actions: list[bpy.types.Action] = []
+    assigned_multi = False
     for sec in sections:
         if sec.typeid != 2:
             continue
         anim = decode_anim_fragment(Reference(sections, sec, 0))
         if anim is None or not anim.channels:
             continue
+        if not _anim_matches_armature(armature_obj, anim):
+            continue
+
+        should_assign = (len(actions) == 0) or (not assigned_multi and anim.key_count > 1)
+        if should_assign and anim.key_count > 1:
+            assigned_multi = True
+
         act = apply_animation_to_armature(
             armature_obj,
             anim,
             f"{base}_0x{sec.s_id:04x}",
             fps=fps,
-            assign_action=(len(actions) == 0),
+            assign_action=should_assign,
         )
         actions.append(act)
         if len(actions) >= max_anims:
