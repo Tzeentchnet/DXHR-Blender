@@ -1067,8 +1067,21 @@ class MaterialRegistry:
             bsdf.inputs["IOR"].default_value = 1.45
             bsdf.inputs["Specular IOR Level"].default_value = 0.6
         elif analyzed.specular_tint is not None:
-            rough = max(0.04, min(0.95, math.sqrt(2.0 / (analyzed.specular_power + 2.0))))
+            # Phong exponent -> roughness: sqrt(2 / (p + 2)), clamped to [0.04, 0.95]
+            rough = max(0.04, min(0.95, math.sqrt(2.0 / (max(analyzed.specular_power, 0.0) + 2.0))))
             bsdf.inputs["Roughness"].default_value = rough
+            if analyzed.specular_power_expr is not None:
+                from .shader_analysis import add as e_add
+                from .shader_analysis import div as e_div
+                from .shader_analysis import max_e as e_max
+                from .shader_analysis import min_e as e_min
+                from .shader_analysis import unop as e_unop
+
+                p_safe = e_max(analyzed.specular_power_expr, Const(0.0))
+                rough_expr = e_unop("sqrt", e_div(Const(2.0), e_add(p_safe, Const(2.0))))
+                rough_expr = e_min(e_max(rough_expr, Const(0.04)), Const(0.95))
+                rough_val = comp.compile_scalar(rough_expr, "Non-Color")
+                _wire_scalar_or_value(links, rough_val, bsdf.inputs["Roughness"])
             spec_val = comp.compile_rgb(*analyzed.specular_tint, is_color_data=True)
             _wire_rgb_or_value(links, spec_val, bsdf.inputs["Specular Tint"])
             bsdf.inputs["Specular IOR Level"].default_value = 0.65

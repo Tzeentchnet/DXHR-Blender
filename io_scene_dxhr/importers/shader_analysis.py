@@ -395,6 +395,59 @@ def expr_uses_sym(e: Expr, name_prefix: str) -> bool:
     return False
 
 
+def _expr_has_cube(e: Expr) -> bool:
+    stack: list[Expr] = [e]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, TexCube):
+            return True
+        if isinstance(cur, UnOp):
+            stack.append(cur.a)
+        elif isinstance(cur, BinOp):
+            stack.extend((cur.a, cur.b))
+        elif isinstance(cur, Select):
+            stack.extend((cur.cond, cur.a, cur.b))
+    return False
+
+
+def _eval_with_tex(e: Expr, tex_val: float) -> float | None:
+    """Numerically evaluate `e` with every Tex2D channel replaced by `tex_val`; None if not closed."""
+    if isinstance(e, Const):
+        return e.val
+    if isinstance(e, Tex2D):
+        return tex_val
+    if isinstance(e, UnOp):
+        a = _eval_with_tex(e.a, tex_val)
+        if a is None:
+            return None
+        if e.op == "neg":
+            return -a
+        if e.op == "abs":
+            return abs(a)
+        if e.op == "sat":
+            return min(1.0, max(0.0, a))
+        if e.op == "sqrt":
+            return math.sqrt(a) if a >= 0.0 else None
+        return None
+    if isinstance(e, BinOp):
+        a = _eval_with_tex(e.a, tex_val)
+        b = _eval_with_tex(e.b, tex_val)
+        if a is None or b is None:
+            return None
+        if e.op == "add":
+            return a + b
+        if e.op == "mul":
+            return a * b
+        if e.op == "div":
+            return a / b if abs(b) > 1e-12 else None
+        if e.op == "min":
+            return min(a, b)
+        if e.op == "max":
+            return max(a, b)
+        return None
+    return None
+
+
 def partial_eval(
     e: Expr,
     env: dict[str, Expr],
@@ -546,6 +599,8 @@ class AnalyzedMaterial:
     emission: tuple[Expr, Expr, Expr] | None = None
     specular_tint: tuple[Expr, Expr, Expr] | None = None
     specular_power: float = 20.0
+    # Set when the Phong exponent is texture-driven; `specular_power` then holds a mid-grey estimate
+    specular_power_expr: Expr | None = None
     reflection_weight: tuple[Expr, Expr, Expr] | None = None
     normal: tuple[Expr, Expr, Expr] | None = None
     alpha: Expr | None = None
@@ -750,6 +805,7 @@ def analyze_pixel_shader(
 
     captured_normal: tuple[Expr, Expr, Expr] | None = None
     captured_spec_powers: list[float] = []
+    captured_spec_power_expr: Expr | None = None
     sampled_tex_ids: set[int] = set()
     has_symbolic_branch = False
 
@@ -977,6 +1033,13 @@ def analyze_pixel_shader(
                         pf = expr_to_float(a[i].a) or expr_to_float(a[i].b)
                         if pf is not None and pf > 0.5:
                             captured_spec_powers.append(pf)
+                        elif pf is None and captured_spec_power_expr is None:
+                            # Texture-driven exponent, e.g. chr_cloth `lerp(cb3[7].w, cb3[1].w, mask)`
+                            p_expr = a[i].b if expr_uses_sym(a[i].a, "SPEC_DIR_LOG") else a[i].a
+                            if not any(
+                                expr_uses_sym(p_expr, s) for s in ("SPEC_", "LIGHT", "NDOTV", "COL_")
+                            ) and not _expr_has_cube(p_expr):
+                                captured_spec_power_expr = p_expr
                     out_v.append(Sym("SPEC_LOBE"))
                 else:
                     out_v.append(unop("exp", a[i]))
@@ -1174,13 +1237,23 @@ def analyze_pixel_shader(
     uses_uv2 = any(expr_uses_sym(e, "UV2_") for e in all_roots)
     uses_color = any(expr_uses_sym(e, "COL_") for e in all_roots)
 
-    spec_power = max(captured_spec_powers) if captured_spec_powers else 20.0
+    spec_power_expr: Expr | None = None
+    if captured_spec_powers:
+        spec_power = max(captured_spec_powers)
+    elif captured_spec_power_expr is not None:
+        spec_power_expr = captured_spec_power_expr
+        # Representative scalar: evaluate with every texture channel at mid-grey
+        mid = _eval_with_tex(spec_power_expr, 0.5)
+        spec_power = mid if mid is not None and mid > 0.0 else 20.0
+    else:
+        spec_power = 20.0
 
     return AnalyzedMaterial(
         base_color=base_color if not _vec_is_zero(base_color) else None,
         emission=unlit if not _vec_is_zero(unlit) else None,
         specular_tint=spec_tint if not _vec_is_zero(spec_tint) else None,
         specular_power=spec_power,
+        specular_power_expr=spec_power_expr,
         reflection_weight=refl_weight if not _vec_is_zero(refl_weight) else None,
         normal=captured_normal,
         alpha=alpha_clean if not _is_one(alpha_clean) else None,
