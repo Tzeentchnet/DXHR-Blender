@@ -1,0 +1,23 @@
+# Deus Ex: Human Revolution Importer (`io_scene_dxhr`) for Blender 5.2
+
+A Blender 5.2+ add-on / extension to import **Deus Ex: Human Revolution (Director's Cut)** models, skeletons, animations, materials, textures, and levels directly from `BIGFILE.000`..`BIGFILE.008` or unpacked `pc-w/` directories.
+
+## Features
+- **Direct BIGFILE & CDRM Support**: Reads multi-volume `BIGFILE.000`..`008` archives and `CDRM` zlib-compressed `.drm` sections without requiring external extraction.
+- **Blender 5.2 Direct Texture Importing**: Converts `PCD9` textures directly in memory and packs DDS blobs via `Image.pack(data=..., data_len=...)` with zero temporary disk files, plus NumPy fallback decoding for specialized formats.
+- **DX11 Shader-Driven Material Node Builder**: Loads `ShaderLib` (`typeid 9`) DXBC shaders, symbolically analyzes pixel/vertex shader constant buffers (`psBufferData`/`vsBufferData`), texture bindings, multi-layer vertex-color/UV2 blends, Fresnel glass, modulate decals, and OpenGL-flipped (`G * A`) normal maps into Blender 5.2 node graphs (with heuristic fallback for standalone DRMs).
+- **NumPy-Accelerated Mesh & Skeleton Importer**: Decodes `RenderModel`, `RenderTerrain` (including per-group instance textures), and `CollisionMesh` vertex attributes, format-aware UVs, BGRA-to-linear vertex colors, normals, and skinning weights using NumPy strided views and `foreach_set` while filtering shadow-only primitive/terrain groups.
+- **Blender 5.2 Layered Actions & Slots**: Decodes `AnimFragment` (`typeid 2`) tracks (single-frame poses, tabulated, constant, and piecewise-linear `AnimDecoder` curves) into Blender 5.2 `Action` layers, strips, and `OBJECT` slots.
+- **Level / Unit Importer**: Imports unit terrain cells, void terrain, streamgroups, instanced IMF props, interactive `Intro` objects, and optional collision meshes organized into collections.
+- **3D View BIGFILE Browser**: Searchable sidebar panel (`View3D > N-Panel > DXHR`) backed by the Director's Cut filelist.
+
+## Installation (Blender 5.2)
+1. Install `dist/io_scene_dxhr-1.0.1.zip` via **Edit > Preferences > Get Extensions > Install from Disk...** (or drag the zip into Blender). To rebuild it: `blender --command extension build --source-dir io_scene_dxhr --output-dir dist`.
+2. Enable **Deus Ex: Human Revolution Importer** and set **DXHR Game Directory** to your installation folder containing `BIGFILE.000` (or an unpacked `pc-w/` folder).
+3. Use **File > Import > Deus Ex: HR ...** or the **DXHR** sidebar tab in the 3D Viewport.
+
+## Documentation
+
+- [Documentation Index](docs/README.md)
+- [DX11 Shader Audit & Extension Guide](docs/shader-audit-and-extension.md) (plus runnable [`docs/audit_shaders.py`](docs/audit_shaders.py))
+- [DXHR File & Archive Formats Reference](docs/file-and-archive-formats.md)

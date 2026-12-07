@@ -1,0 +1,24 @@
+schema_version = "1.0.0"
+
+id = "io_scene_dxhr"
+version = "1.0.2"
+name = "Deus Ex: Human Revolution Importer"
+tagline = "Import DXHR models, skeletons, animations, materials and levels"
+maintainer = "DXHR-Blender Contributors"
+type = "add-on"
+
+blender_version_min = "5.2.0"
+
+license = [
+  "SPDX:GPL-3.0-or-later",
+]
+
+tags = ["Import-Export", "3D View", "Animation"]
+
+[build]
+paths_exclude_pattern = [
+  "__pycache__/",
+  "*.pyc",
+  "/.git/",
+  "/*.zip",
+]
