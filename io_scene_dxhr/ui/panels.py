@@ -21,7 +21,16 @@ class DXHR_UL_filelist(bpy.types.UIList):
         index,
     ):
         if self.layout_type in {"DEFAULT", "COMPACT"}:
-            layout.label(text=item.display_name, icon="FILE_3D")
+            flags = item.flags
+            if "L" in flags:
+                ico = "WORLD"
+            elif "M" in flags:
+                ico = "MESH_DATA"
+            elif "A" in flags:
+                ico = "ARMATURE_DATA"
+            else:
+                ico = "FILE"
+            layout.label(text=item.display_name, icon=ico)
         elif self.layout_type == "GRID":
             layout.alignment = "CENTER"
             layout.label(text="", icon="FILE_3D")
@@ -52,7 +61,9 @@ class DXHR_PT_main(bpy.types.Panel):
         row.prop(props, "search_query", text="", icon="VIEWZOOM")
         row.operator("dxhr.refresh_filelist", text="", icon="FILE_REFRESH")
 
-        layout.prop(props, "category", text="")
+        row = layout.row(align=True)
+        row.prop(props, "category", text="")
+        row.prop(props, "show_empty", text="", icon="HIDE_OFF" if props.show_empty else "HIDE_ON")
 
         layout.template_list(
             "DXHR_UL_filelist",
@@ -63,6 +74,13 @@ class DXHR_PT_main(bpy.types.Panel):
             "filelist_index",
             rows=7,
         )
+        if not props.filelist_loaded:
+            layout.label(text="Press Refresh to list DRMs", icon="INFO")
+        elif len(props.filelist_entries) < props.filelist_total:
+            layout.label(
+                text=f"Showing {len(props.filelist_entries)} of {props.filelist_total}; refine search",
+                icon="INFO",
+            )
 
         # Import actions for selected entry
         col = layout.column(align=True)
