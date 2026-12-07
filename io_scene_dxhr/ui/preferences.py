@@ -14,6 +14,7 @@ from bpy.props import (
 )
 
 from ..core.drm import DRMDatabase
+from ..importers.models import MODEL_PERMUTATION_ITEMS
 
 DEFAULT_IMPORT_SCALE = 0.003
 
@@ -249,6 +250,12 @@ class DXHRSceneProperties(bpy.types.PropertyGroup):
         name="Linked Meshes",
         description="Import modular character kit parts (body, hands, legs, accessories) onto the armature",
         default=True,
+    )
+    model_permutations: EnumProperty(
+        name="Permutations",
+        description="How to handle models with multiple permutations (e.g. intact, damaged, and destroyed states)",
+        items=MODEL_PERMUTATION_ITEMS,
+        default="COLLECTIONS",
     )
     lvl_cells: BoolProperty(name="Cells", default=True)
     lvl_streamgroups: BoolProperty(name="Streamgroups", default=True)
