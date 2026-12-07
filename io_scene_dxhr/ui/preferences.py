@@ -57,13 +57,86 @@ def _set_scene_import_scale(self, value: float) -> None:
         self.import_scale_override = value
 
 
+# Steam app ids: Director's Cut first (matches the bundled filelist), then the original release.
+_STEAM_APP_IDS = ("238010", "28050")
+_detected_game_path: str | None = None
+
+
+def _steam_roots() -> list[str]:
+    roots: list[str] = []
+    if os.name == "nt":
+        try:
+            import winreg
+
+            for hive, key, value in (
+                (winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath"),
+                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath"),
+            ):
+                try:
+                    with winreg.OpenKey(hive, key) as k:
+                        roots.append(os.path.normpath(winreg.QueryValueEx(k, value)[0]))
+                except OSError:
+                    pass
+        except ImportError:
+            pass
+    else:
+        home = os.path.expanduser("~")
+        roots += [
+            os.path.join(home, ".steam", "steam"),
+            os.path.join(home, ".local", "share", "Steam"),
+            os.path.join(home, "Library", "Application Support", "Steam"),
+        ]
+    return [r for r in dict.fromkeys(roots) if os.path.isdir(r)]
+
+
+def detect_game_path() -> str:
+    """Find a Steam install of DXHR containing BIGFILE.000, or return ""."""
+    libraries: list[str] = []
+    for root in _steam_roots():
+        libraries.append(root)
+        vdf = os.path.join(root, "steamapps", "libraryfolders.vdf")
+        try:
+            with open(vdf, encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    parts = line.strip().split('"')
+                    if len(parts) >= 4 and parts[1].lower() == "path":
+                        libraries.append(os.path.normpath(parts[3].replace("\\\\", "\\")))
+        except OSError:
+            pass
+
+    for lib in dict.fromkeys(libraries):
+        steamapps = os.path.join(lib, "steamapps")
+        for app_id in _STEAM_APP_IDS:
+            manifest = os.path.join(steamapps, f"appmanifest_{app_id}.acf")
+            try:
+                with open(manifest, encoding="utf-8", errors="ignore") as f:
+                    for line in f:
+                        parts = line.strip().split('"')
+                        if len(parts) >= 4 and parts[1].lower() == "installdir":
+                            cand = os.path.join(steamapps, "common", parts[3])
+                            if os.path.isfile(os.path.join(cand, "BIGFILE.000")):
+                                return cand
+            except OSError:
+                pass
+    return ""
+
+
+def _cached_detected_game_path() -> str:
+    global _detected_game_path
+    if _detected_game_path is None:
+        _detected_game_path = detect_game_path()
+    return _detected_game_path
+
+
 def resolve_game_path(context: bpy.types.Context | None = None, override: str = "") -> str:
+    """Return the game directory: explicit override, then Preferences, then a detected Steam install."""
     if override and os.path.exists(override):
         return override
     prefs = get_addon_prefs(context)
-    if prefs and prefs.game_path and os.path.exists(prefs.game_path):
-        return prefs.game_path
-    return ""
+    if prefs and prefs.game_path:
+        path = bpy.path.abspath(prefs.game_path)
+        return path if os.path.exists(path) else ""
+    return _cached_detected_game_path()
 
 
 class DXHRPreferences(bpy.types.AddonPreferences):
@@ -71,9 +144,10 @@ class DXHRPreferences(bpy.types.AddonPreferences):
 
     game_path: StringProperty(
         name="DXHR Game Directory",
-        description="Folder containing BIGFILE.000..008 or unpacked pc-w/ directory",
+        description="Folder containing BIGFILE.000..008 or unpacked pc-w/ directory. "
+        "Leave empty to use an auto-detected Steam install",
         subtype="DIR_PATH",
-        default=r"C:\Users\KENP\Downloads\LuaTools Depots\238010",
+        default="",
     )
 
     default_scale: FloatProperty(
@@ -91,13 +165,31 @@ class DXHRPreferences(bpy.types.AddonPreferences):
 
     def draw(self, context: bpy.types.Context) -> None:
         layout = self.layout
-        layout.prop(self, "game_path")
+        row = layout.row(align=True)
+        row.prop(self, "game_path")
+        row.operator("dxhr.detect_game_path", text="", icon="VIEWZOOM")
+        if not self.game_path:
+            detected = _cached_detected_game_path()
+            layout.label(
+                text=f"Auto-detected: {detected}" if detected else "No Steam install detected; set the folder manually",
+                icon="INFO" if detected else "ERROR",
+            )
         layout.prop(self, "default_scale")
 
 
 class DXHRFileEntry(bpy.types.PropertyGroup):
     path: StringProperty(name="DRM Path")
     display_name: StringProperty(name="Name")
+    flags: StringProperty(name="Content Flags")
+
+
+def _on_browser_filter_update(self, context: bpy.types.Context) -> None:
+    """Re-run the list filter when category / toggles change, once the list has been shown."""
+    if not self.filelist_loaded:
+        return
+    from .operators import populate_filelist
+
+    populate_filelist(context)
 
 
 class DXHRSceneProperties(bpy.types.PropertyGroup):
@@ -105,21 +197,31 @@ class DXHRSceneProperties(bpy.types.PropertyGroup):
         name="Search",
         description="Filter BIGFILE DRM entries by substring",
         default="",
+        update=_on_browser_filter_update,
     )
     category: EnumProperty(
         name="Category",
         items=[
-            ("ALL", "All DRMs", "Show all DRM files"),
-            ("LEVELS", "Levels / Units", "Top-level unit and scenario DRMs"),
-            ("ANIMS", "Animations", "Animation library DRMs"),
+            ("LEVELS", "Levels", "Game level unit DRMs (e.g. det_adam_apt_a, sha_city_lowerworker)"),
+            ("OBJECTS", "Characters & Objects", "Character, weapon and object DRMs"),
             ("IMF", "IMF Props", "Instantiated mesh files (pc-w\\imf\\...)"),
-            ("OBJECTS", "Characters & Objects", "Object and character DRMs"),
+            ("ANIMS", "Animations", "DRMs that contain animation data"),
+            ("ALL", "All DRMs", "Show all DRM files"),
         ],
-        default="ALL",
+        default="LEVELS",
+        update=_on_browser_filter_update,
+    )
+    show_empty: BoolProperty(
+        name="Show Empty DRMs",
+        description="Also list DRMs with no meshes, animations or level data "
+        "(shader libraries, cinematic streams, credits images, database tables)",
+        default=False,
+        update=_on_browser_filter_update,
     )
     filelist_entries: CollectionProperty(type=DXHRFileEntry)
     filelist_index: IntProperty(name="Active Entry", default=0)
     filelist_loaded: BoolProperty(default=False)
+    filelist_total: IntProperty(default=0)
 
     import_scale_override: FloatProperty(
         name="Import Scale Override",

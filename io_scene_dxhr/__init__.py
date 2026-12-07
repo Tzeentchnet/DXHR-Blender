@@ -7,6 +7,7 @@ from bpy.props import PointerProperty
 
 from .ui.operators import (
     DXHR_OT_browser_import,
+    DXHR_OT_detect_game_path,
     DXHR_OT_import_animation,
     DXHR_OT_import_level,
     DXHR_OT_import_model,
@@ -35,6 +36,7 @@ _CLASSES = (
     DXHRFileEntry,
     DXHRSceneProperties,
     DXHR_OT_refresh_filelist,
+    DXHR_OT_detect_game_path,
     DXHR_OT_import_model,
     DXHR_OT_import_level,
     DXHR_OT_import_animation,

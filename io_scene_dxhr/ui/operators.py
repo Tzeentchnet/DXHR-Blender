@@ -7,12 +7,14 @@ import bpy
 from bpy.props import BoolProperty, FloatProperty, IntProperty, StringProperty
 from bpy_extras.io_utils import ImportHelper
 
-from ..core.drm import load_bundled_filelist
+from ..core.drm import load_bundled_drm_index, load_bundled_filelist
 from ..importers.animations import import_animations_from_db, import_animations_from_file
 from ..importers.levels import LevelImportOptions, import_level_from_db
 from ..importers.models import import_model_from_db, import_standalone_drm_file
 from .preferences import (
     DEFAULT_IMPORT_SCALE,
+    detect_game_path,
+    get_addon_prefs,
     get_cached_db,
     get_default_scale,
     resolve_game_path,
@@ -25,33 +27,95 @@ def _resolve_operator_scale(operator: bpy.types.Operator, context: bpy.types.Con
     return get_default_scale(context)
 
 
-def _filter_paths(paths: list[str], query: str, category: str) -> list[str]:
+MAX_LIST_ENTRIES = 2000
+
+# Level unit DRMs sit directly under pc-w\ and start with a hub/mission prefix.
+# Used only for DRMs missing from the bundled index (e.g. other game editions).
+_LEVEL_PREFIXES = ("det_", "sha_", "pan_", "pic_", "sin_", "dlc_")
+
+
+def _guess_flags(pl: str) -> str:
+    """Name-based fallback classification for DRMs absent from the bundled index."""
+    rel = pl.removeprefix("pc-w\\")
+    stem = rel.removesuffix(".drm")
+    if "\\" not in rel and stem.startswith(_LEVEL_PREFIXES) and not stem.endswith("_database"):
+        return "L"
+    if rel.startswith(("shaderlibs\\", "design_database\\", "audio\\", "art\\cinematics\\cinstream\\")):
+        return ""
+    if "anim" in rel:
+        return "A"
+    return "M"
+
+
+def _filter_paths(
+    paths: list[str],
+    query: str,
+    category: str,
+    show_empty: bool = False,
+    limit: int = MAX_LIST_ENTRIES,
+) -> tuple[list[tuple[str, str]], int]:
+    """Return ([(path, flags), ...] up to limit, total match count)."""
+    index = load_bundled_drm_index()
     q = query.strip().lower()
-    out: list[str] = []
+    out: list[tuple[str, str]] = []
+    total = 0
     for p in paths:
         pl = p.lower()
         if not pl.endswith(".drm"):
             continue
         if q and q not in pl:
             continue
-        if category == "ANIMS":
-            if "anim" not in pl:
+        key = pl if pl.startswith("pc-w\\") else "pc-w\\" + pl
+        flags = index.get(key)
+        if flags is None:
+            flags = _guess_flags(key)
+
+        if category == "LEVELS":
+            if "L" not in flags:
+                continue
+        elif category == "ANIMS":
+            if "A" not in flags:
                 continue
         elif category == "IMF":
-            if not pl.startswith("pc-w\\imf\\") and "\\imf\\" not in pl:
-                continue
-        elif category == "LEVELS":
-            if "\\" in pl.removeprefix("pc-w\\"):
-                continue
-            if any(k in pl for k in ("global", "player", "shader", "script", "cine")):
+            if "\\imf\\" not in key:
                 continue
         elif category == "OBJECTS":
-            if "\\imf\\" in pl or "streamgroups\\" in pl or "shaderlibs\\" in pl:
+            if "L" in flags or "\\imf\\" in key or "\\streamgroups\\" in key or "\\shaderlibs\\" in key:
                 continue
-        out.append(p)
-        if len(out) >= 1000:
-            break
-    return out
+
+        if not flags and not show_empty:
+            continue
+
+        total += 1
+        if len(out) < limit:
+            out.append((p, flags))
+    return out, total
+
+
+def populate_filelist(context: bpy.types.Context) -> tuple[int, int]:
+    """Refill the scene's DRM browser list from the current search/category. Returns (shown, total)."""
+    props = context.scene.dxhr_props
+    all_paths = load_bundled_filelist()
+    if not all_paths:
+        gpath = resolve_game_path(context)
+        if gpath:
+            db = get_cached_db(gpath)
+            if hasattr(db.fs, "filelist"):
+                all_paths = list(db.fs.filelist)
+
+    filtered, total = _filter_paths(
+        all_paths, props.search_query, props.category, props.show_empty
+    )
+    props.filelist_entries.clear()
+    for p, flags in filtered:
+        item = props.filelist_entries.add()
+        item.path = p
+        item.display_name = p.removeprefix("pc-w\\")
+        item.flags = flags
+    props.filelist_index = 0
+    props.filelist_loaded = True
+    props.filelist_total = total
+    return len(filtered), total
 
 
 class DXHR_OT_refresh_filelist(bpy.types.Operator):
@@ -60,24 +124,28 @@ class DXHR_OT_refresh_filelist(bpy.types.Operator):
     bl_description = "Populate the BIGFILE DRM browser list"
 
     def execute(self, context: bpy.types.Context):
-        props = context.scene.dxhr_props
-        all_paths = load_bundled_filelist()
-        if not all_paths:
-            gpath = resolve_game_path(context)
-            if gpath:
-                db = get_cached_db(gpath)
-                if hasattr(db.fs, "filelist"):
-                    all_paths = list(db.fs.filelist)
+        shown, total = populate_filelist(context)
+        if shown < total:
+            self.report({"INFO"}, f"Listed {shown} of {total} DRM entries (refine the search to see more)")
+        else:
+            self.report({"INFO"}, f"Listed {total} DRM entries")
+        return {"FINISHED"}
 
-        filtered = _filter_paths(all_paths, props.search_query, props.category)
-        props.filelist_entries.clear()
-        for p in filtered:
-            item = props.filelist_entries.add()
-            item.path = p
-            item.display_name = p.removeprefix("pc-w\\")
-        props.filelist_index = 0
-        props.filelist_loaded = True
-        self.report({"INFO"}, f"Listed {len(filtered)} DRM entries")
+
+class DXHR_OT_detect_game_path(bpy.types.Operator):
+    bl_idname = "dxhr.detect_game_path"
+    bl_label = "Detect DXHR Install"
+    bl_description = "Search Steam libraries for a DXHR install and fill in the game directory"
+
+    def execute(self, context: bpy.types.Context):
+        path = detect_game_path()
+        if not path:
+            self.report({"WARNING"}, "No Steam install of DXHR found; set the folder manually")
+            return {"CANCELLED"}
+        prefs = get_addon_prefs(context)
+        if prefs is not None:
+            prefs.game_path = path
+        self.report({"INFO"}, f"Found DXHR at {path}")
         return {"FINISHED"}
 
 

@@ -662,3 +662,27 @@ def load_bundled_filelist() -> list[str]:
         return []
     with gzip.open(data_path, "rt", encoding="utf-8") as f:
         return [line.strip() for line in f if line.strip()]
+
+
+_DRM_INDEX: dict[str, str] | None = None
+
+
+def load_bundled_drm_index() -> dict[str, str]:
+    """Load data/drm_index_dc.txt.gz: lowercase DRM path -> content flags.
+
+    Flags: ``L`` level unit, ``M`` has RenderMesh, ``A`` has Animation; an
+    empty string means the DRM holds nothing the addon can import. Built by
+    docs/build_drm_index.py. Returns {} if the file is missing.
+    """
+    global _DRM_INDEX
+    if _DRM_INDEX is None:
+        index: dict[str, str] = {}
+        data_path = Path(__file__).resolve().parent.parent / "data" / "drm_index_dc.txt.gz"
+        if data_path.is_file():
+            with gzip.open(data_path, "rt", encoding="utf-8") as f:
+                for line in f:
+                    flags, sep, path = line.rstrip("\r\n").partition("\t")
+                    if sep:
+                        index[path.lower()] = flags
+        _DRM_INDEX = index
+    return _DRM_INDEX
