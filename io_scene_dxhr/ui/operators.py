@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import os
 import bpy
-from bpy.props import BoolProperty, FloatProperty, IntProperty, StringProperty
+from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, StringProperty
 from bpy_extras.io_utils import ImportHelper
 
 from ..core.drm import load_bundled_drm_index, load_bundled_filelist
 from ..importers.animations import import_animations_from_db, import_animations_from_file
 from ..importers.levels import LevelImportOptions, import_level_from_db
-from ..importers.models import import_model_from_db, import_standalone_drm_file
+from ..importers.models import MODEL_PERMUTATION_ITEMS, import_model_from_db, import_standalone_drm_file
 from .preferences import (
     DEFAULT_IMPORT_SCALE,
     detect_game_path,
@@ -181,6 +181,12 @@ class DXHR_OT_import_model(bpy.types.Operator, ImportHelper):
         description="Import modular character kit parts onto the armature",
         default=True,
     )
+    model_permutations: EnumProperty(
+        name="Permutations",
+        description="How to handle models with multiple permutations (e.g. intact, damaged, and destroyed states)",
+        items=MODEL_PERMUTATION_ITEMS,
+        default="COLLECTIONS",
+    )
 
     def invoke(self, context: bpy.types.Context, event: bpy.types.Event):
         if not self.properties.is_property_set("scale"):
@@ -203,6 +209,7 @@ class DXHR_OT_import_model(bpy.types.Operator, ImportHelper):
                 import_lods=self.import_lods,
                 import_skeleton=self.import_skeleton,
                 import_linked_meshes=self.import_linked_meshes,
+                model_permutations=self.model_permutations,
             )
             self.report(
                 {"INFO"},
@@ -225,6 +232,7 @@ class DXHR_OT_import_model(bpy.types.Operator, ImportHelper):
                 import_lods=self.import_lods,
                 import_skeleton=self.import_skeleton,
                 import_linked_meshes=self.import_linked_meshes,
+                model_permutations=self.model_permutations,
             )
         else:
             res = import_standalone_drm_file(
@@ -233,6 +241,7 @@ class DXHR_OT_import_model(bpy.types.Operator, ImportHelper):
                 scale=scale,
                 import_lods=self.import_lods,
                 import_skeleton=self.import_skeleton,
+                model_permutations=self.model_permutations,
             )
         self.report({"INFO"}, f"Imported {len(res.meshes)} mesh(es)")
         return {"FINISHED"}
@@ -384,6 +393,7 @@ class DXHR_OT_browser_import(bpy.types.Operator):
                 import_lods=props.import_lods,
                 import_skeleton=props.import_skeleton,
                 import_linked_meshes=props.import_linked_meshes,
+                model_permutations=props.model_permutations,
             )
             self.report({"INFO"}, f"Imported {len(res.meshes)} mesh(es) from {drm_path}")
         elif self.mode == "LEVEL":

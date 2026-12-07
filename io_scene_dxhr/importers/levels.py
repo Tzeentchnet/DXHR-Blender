@@ -171,6 +171,7 @@ def import_level_from_db(
                 import_lods=opts.import_lods,
                 import_skeleton=False,
                 instantiate=False,
+                model_permutations="PRIMARY_ONLY",
             )
             mesh_cache[key] = res.meshes
             return res.meshes

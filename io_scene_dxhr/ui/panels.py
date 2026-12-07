@@ -99,6 +99,7 @@ class DXHR_PT_main(bpy.types.Panel):
         row_m.prop(props, "import_skeleton")
         row_m.prop(props, "import_lods")
         sbox.prop(props, "import_linked_meshes")
+        sbox.prop(props, "model_permutations")
         sbox.prop(props, "anim_max_count")
 
         lbox = layout.box()

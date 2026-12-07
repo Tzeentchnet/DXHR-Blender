@@ -29,6 +29,24 @@ _HH = struct.Struct("<HH").unpack_from
 _ANIM_ENTRY = struct.Struct("<HHII").unpack_from
 _KIT_53_SIG = b"\x01\x00\x53\x00\x0b\xb0\x00\x00"
 
+MODEL_PERMUTATION_ITEMS = (
+    (
+        "COLLECTIONS",
+        "Separate Collections",
+        "Import all model permutations (e.g. damaged/destroyed states) into their own sub-collections; extra permutations start hidden",
+    ),
+    (
+        "PRIMARY_ONLY",
+        "Primary Only",
+        "Import only the primary model (m0) and skip damaged, destroyed, or alternate permutations",
+    ),
+    (
+        "ALL",
+        "All (Same Collection)",
+        "Import all model permutations flat into the same collection",
+    ),
+)
+
 
 @dataclass
 class CharacterKitPart:
@@ -484,6 +502,19 @@ def _register_drm_assets(
             mat_registry.register_section(sections, sec, basename)
 
 
+def _find_layer_collection(
+    layer_coll: bpy.types.LayerCollection, target: bpy.types.Collection
+) -> bpy.types.LayerCollection | None:
+    """Recursively locate the LayerCollection wrapping `target`."""
+    if layer_coll.collection == target:
+        return layer_coll
+    for child in layer_coll.children:
+        found = _find_layer_collection(child, target)
+        if found is not None:
+            return found
+    return None
+
+
 def _import_object_models(
     context: bpy.types.Context,
     dtp_ref: Reference,
@@ -498,6 +529,7 @@ def _import_object_models(
     import_skeleton: bool,
     import_linked_meshes: bool,
     instantiate: bool,
+    model_permutations: str = "COLLECTIONS",
     requested_drm: str | None = None,
 ) -> ImportedModelResult:
     """Import an Object (typeid 11) DTP model array, skeleton, and linked kit parts."""
@@ -510,15 +542,41 @@ def _import_object_models(
     if not isinstance(models_arr, Reference) or num_models == 0:
         return result
 
-    imported_rm_ids: set[int] = set()
+    valid_models: list[tuple[int, Reference, Reference]] = []
     for mi in range(num_models):
         model_ref = models_arr.deref(mi * 4)
         if not isinstance(model_ref, Reference):
             continue
-
         rmesh_ref = model_ref.deref(0x64)
         if not isinstance(rmesh_ref, Reference):
             continue
+        valid_models.append((mi, model_ref, rmesh_ref))
+
+    if not valid_models:
+        return result
+
+    if model_permutations == "PRIMARY_ONLY":
+        selected_models = [valid_models[0]]
+    else:
+        selected_models = valid_models
+
+    has_multiple = len(selected_models) > 1
+    base_coll = collection or context.scene.collection
+    use_perm_collections = instantiate and has_multiple and model_permutations == "COLLECTIONS"
+    perm_root_coll: bpy.types.Collection | None = None
+    if use_perm_collections:
+        perm_root_coll = bpy.data.collections.new(basename)
+        base_coll.children.link(perm_root_coll)
+
+    primary_shown = False
+    imported_rm_ids: set[int] = set()
+    for mi, model_ref, rmesh_ref in selected_models:
+        if use_perm_collections:
+            assert perm_root_coll is not None
+            model_coll = bpy.data.collections.new(f"{basename}_m{mi}")
+            perm_root_coll.children.link(model_coll)
+        else:
+            model_coll = base_coll
 
         arm_obj = None
         if import_skeleton and instantiate:
@@ -526,9 +584,9 @@ def _import_object_models(
             if not segments:
                 segments = read_segments_from_mesh_header(rmesh_ref)
             if segments:
-                arm_name = f"{basename}_Armature" if num_models == 1 else f"{basename}_Armature_{mi}"
+                arm_name = f"{basename}_Armature" if not has_multiple else f"{basename}_Armature_{mi}"
                 arm_obj = build_armature(
-                    context, arm_name, segments, collection=collection, scale=scale
+                    context, arm_name, segments, collection=model_coll, scale=scale
                 )
                 if arm_obj is not None:
                     arm_obj["dxhr_anim_ids"] = anim_ids
@@ -538,7 +596,7 @@ def _import_object_models(
                     result.armatures.append(arm_obj)
                     result.objects.append(arm_obj)
 
-        rm_name = basename if num_models == 1 else f"{basename}_m{mi}"
+        rm_name = basename if not has_multiple else f"{basename}_m{mi}"
         head_overrides = kit_info.head_overrides if (mi == 0 and kit_info is not None) else None
         built = load_rendermesh_section(
             context,
@@ -548,7 +606,7 @@ def _import_object_models(
             mat_reg,
             instantiate=instantiate,
             armature_object=arm_obj,
-            collection=collection,
+            collection=model_coll,
             scale=scale,
             import_lods=import_lods,
             material_overrides=head_overrides,
@@ -572,7 +630,7 @@ def _import_object_models(
                     mat_reg,
                     instantiate=instantiate,
                     armature_object=arm_obj,
-                    collection=collection,
+                    collection=model_coll,
                     scale=scale,
                     import_lods=import_lods,
                     material_overrides=part.material_overrides,
@@ -581,6 +639,25 @@ def _import_object_models(
                     result.meshes.append(mesh)
                     if mobj is not None:
                         result.objects.append(mobj)
+
+        # Hide secondary permutation collections only after build_armature / object creation
+        # so view-layer selection and EDIT mode calls on the armature succeed.
+        if use_perm_collections:
+            assert perm_root_coll is not None
+            if len(model_coll.objects) == 0:
+                perm_root_coll.children.unlink(model_coll)
+                bpy.data.collections.remove(model_coll)
+            elif not primary_shown:
+                primary_shown = True
+            else:
+                model_coll.hide_render = True
+                lc = _find_layer_collection(context.view_layer.layer_collection, model_coll)
+                if lc is not None:
+                    lc.hide_viewport = True
+
+    if use_perm_collections and perm_root_coll is not None and len(perm_root_coll.children) == 0:
+        base_coll.children.unlink(perm_root_coll)
+        bpy.data.collections.remove(perm_root_coll)
 
     return result
 
@@ -599,6 +676,7 @@ def import_model_from_db(
     import_skeleton: bool = True,
     import_linked_meshes: bool = True,
     instantiate: bool = True,
+    model_permutations: str = "COLLECTIONS",
     _name_override: str | None = None,
     _allow_derived_fallback: bool = True,
     _requested_drm: str | None = None,
@@ -634,6 +712,7 @@ def import_model_from_db(
                     import_skeleton=import_skeleton,
                     import_linked_meshes=import_linked_meshes,
                     instantiate=instantiate,
+                    model_permutations=model_permutations,
                     _name_override=basename,
                     _allow_derived_fallback=False,
                     _requested_drm=drm_path,
@@ -672,6 +751,7 @@ def import_model_from_db(
                 import_skeleton=import_skeleton,
                 import_linked_meshes=import_linked_meshes,
                 instantiate=instantiate,
+                model_permutations=model_permutations,
                 requested_drm=_requested_drm,
             )
 
@@ -828,6 +908,7 @@ def import_standalone_drm_file(
     scale: float = 0.003,
     import_lods: bool = False,
     import_skeleton: bool = True,
+    model_permutations: str = "COLLECTIONS",
 ) -> ImportedModelResult:
     """Import a standalone .drm file from disk without needing a BIGFILE."""
     with open(filepath, "rb") as f:
@@ -866,6 +947,7 @@ def import_standalone_drm_file(
                 import_skeleton=import_skeleton,
                 import_linked_meshes=True,
                 instantiate=True,
+                model_permutations=model_permutations,
             )
             if obj_res.meshes or obj_res.armatures:
                 return obj_res
