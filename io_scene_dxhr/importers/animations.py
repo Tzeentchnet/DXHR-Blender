@@ -381,6 +381,14 @@ def apply_animation_to_armature(
     for pb in armature_obj.pose.bones:
         pb.rotation_mode = "QUATERNION"
 
+    # Manual frame range so the clip length survives NLA use and export, and a
+    # fake user so actions not assigned to the armature are kept on save.
+    first, last = float(frames_np[0]), float(frames_np[-1])
+    action.use_frame_range = True
+    action.frame_start = first
+    action.frame_end = max(last, first + 1.0)
+    action.use_fake_user = True
+
     if assign_action:
         if armature_obj.animation_data is None:
             armature_obj.animation_data_create()
@@ -497,6 +505,60 @@ def _anim_matches_armature(armature_obj: bpy.types.Object, anim: DecodedAnimatio
     return True
 
 
+def _section_key_count(sec: Section) -> int:
+    return _U16(sec.payload, 0x32)[0] if len(sec.payload) >= 0x34 else 0
+
+
+def _import_candidates(
+    armature_obj: bpy.types.Object,
+    candidates: list[tuple[str, Any, Section]],
+    *,
+    max_anims: int,
+    fps: float,
+) -> list[bpy.types.Action]:
+    """Decode and apply (drm_base, sections, section) candidates onto the armature.
+
+    Multi-key clips are imported before single-frame poses, so bind poses do not
+    use up max_anims, and the first multi-key clip becomes the active action.
+    The scene frame range is set to the active action's range.
+    """
+    ordered = sorted(candidates, key=lambda c: _section_key_count(c[2]) <= 1)
+    actions: list[bpy.types.Action] = []
+    assigned: bpy.types.Action | None = None
+    seen: set[int] = set()
+
+    for base, sections, sec in ordered:
+        if sec.s_id in seen:
+            continue
+        anim = decode_anim_fragment(Reference(sections, sec, 0))
+        if anim is None or not anim.channels:
+            continue
+        if not _anim_matches_armature(armature_obj, anim):
+            continue
+        seen.add(sec.s_id)
+
+        act = apply_animation_to_armature(
+            armature_obj,
+            anim,
+            f"{base}_0x{sec.s_id:04x}",
+            fps=fps,
+            assign_action=assigned is None,
+        )
+        if assigned is None:
+            assigned = act
+        actions.append(act)
+        if len(actions) >= max_anims:
+            break
+
+    if assigned is not None:
+        scene = bpy.context.scene
+        start, end = assigned.frame_range
+        scene.frame_start = int(round(start))
+        scene.frame_end = max(int(round(end)), scene.frame_start)
+        scene.frame_current = scene.frame_start
+    return actions
+
+
 def import_animations_from_db(
     db: DRMDatabase,
     drm_path: str,
@@ -513,9 +575,7 @@ def import_animations_from_db(
         if src_drm and _normalize_dep_drm(src_drm) != _normalize_dep_drm(drm_path):
             anim_sources = _find_animation_drms(db, src_drm, raise_if_missing_root=False)
 
-    actions: list[bpy.types.Action] = []
-    assigned_multi = False
-
+    candidates: list[tuple[str, Any, Section]] = []
     for src_path, src_sections in anim_sources:
         base = os.path.splitext(os.path.basename(src_path.replace("\\", "/")))[0]
         for sec in src_sections:
@@ -523,29 +583,9 @@ def import_animations_from_db(
                 continue
             if section_ids is not None and sec.s_id not in section_ids:
                 continue
-            anim = decode_anim_fragment(Reference(src_sections, sec, 0))
-            if anim is None or not anim.channels:
-                continue
-            if not _anim_matches_armature(armature_obj, anim):
-                continue
+            candidates.append((base, src_sections, sec))
 
-            should_assign = (len(actions) == 0) or (not assigned_multi and anim.key_count > 1)
-            if should_assign and anim.key_count > 1:
-                assigned_multi = True
-
-            act_name = f"{base}_0x{sec.s_id:04x}"
-            act = apply_animation_to_armature(
-                armature_obj,
-                anim,
-                act_name,
-                fps=fps,
-                assign_action=should_assign,
-            )
-            actions.append(act)
-            if len(actions) >= max_anims:
-                return actions
-
-    return actions
+    return _import_candidates(armature_obj, candidates, max_anims=max_anims, fps=fps)
 
 
 def import_animations_from_file(
@@ -563,29 +603,5 @@ def import_animations_from_file(
         raise ValueError(f"Invalid DRM file: {filepath}")
 
     base = os.path.splitext(os.path.basename(filepath))[0]
-    actions: list[bpy.types.Action] = []
-    assigned_multi = False
-    for sec in sections:
-        if sec.typeid != 2:
-            continue
-        anim = decode_anim_fragment(Reference(sections, sec, 0))
-        if anim is None or not anim.channels:
-            continue
-        if not _anim_matches_armature(armature_obj, anim):
-            continue
-
-        should_assign = (len(actions) == 0) or (not assigned_multi and anim.key_count > 1)
-        if should_assign and anim.key_count > 1:
-            assigned_multi = True
-
-        act = apply_animation_to_armature(
-            armature_obj,
-            anim,
-            f"{base}_0x{sec.s_id:04x}",
-            fps=fps,
-            assign_action=should_assign,
-        )
-        actions.append(act)
-        if len(actions) >= max_anims:
-            break
-    return actions
+    candidates = [(base, sections, sec) for sec in sections if sec.typeid == 2]
+    return _import_candidates(armature_obj, candidates, max_anims=max_anims, fps=fps)
