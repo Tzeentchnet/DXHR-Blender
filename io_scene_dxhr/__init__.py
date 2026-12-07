@@ -5,6 +5,7 @@ from __future__ import annotations
 import bpy
 from bpy.props import PointerProperty
 
+from .importers.animations import register_action_range_sync, unregister_action_range_sync
 from .ui.operators import (
     DXHR_OT_browser_import,
     DXHR_OT_detect_game_path,
@@ -65,9 +66,11 @@ def register() -> None:
     bpy.types.TOPBAR_MT_file_import.append(_menu_import_model)
     bpy.types.TOPBAR_MT_file_import.append(_menu_import_level)
     bpy.types.TOPBAR_MT_file_import.append(_menu_import_anim)
+    register_action_range_sync()
 
 
 def unregister() -> None:
+    unregister_action_range_sync()
     bpy.types.TOPBAR_MT_file_import.remove(_menu_import_anim)
     bpy.types.TOPBAR_MT_file_import.remove(_menu_import_level)
     bpy.types.TOPBAR_MT_file_import.remove(_menu_import_model)
