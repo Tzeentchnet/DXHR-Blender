@@ -312,10 +312,19 @@ def read_rendermodel(
     collection: bpy.types.Collection | None = None,
     scale: float = 1.0,
     import_lods: bool = False,
+    slot_materials: dict[int, bpy.types.Material] | None = None,
+    replaceable_mat_indices: set[int] | None = None,
 ) -> list[tuple[bpy.types.Mesh, bpy.types.Object | None]]:
-    """Parse a CDC 'Mesh' (ModelData) blob and build Blender meshes (NumPy accelerated)."""
+    """Parse a CDC 'Mesh' (ModelData) blob and build Blender meshes (NumPy accelerated).
+
+    `slot_materials` maps a PrimGroup material slot (+0x20) to the material the owning Object
+    assigns to it. A PrimGroup takes its slot material only when its own material index (+0x28)
+    is in `replaceable_mat_indices` (placeholder materials the game always swaps out).
+    """
     if len(data) < 0x80 or data[:4] != b"Mesh":
         return []
+    base_materials: list[bpy.types.Material | None] = list(materials or [])
+    use_slots = bool(slot_materials) and bool(replaceable_mat_indices)
 
     n_indices = _U32(data, 0x0C)[0]
     o_prim_groups = _U32(data, 0x54)[0]
@@ -365,12 +374,21 @@ def read_rendermodel(
         batch_tris = indices_np[i_index : i_index + n_triangles * 3].reshape(-1, 3)
         tris_parts: list[np.ndarray] = []
         poly_mats_parts: list[np.ndarray] = []
+        batch_mats = list(base_materials)
+        slot_used = False
         tri_cursor = 0
         for _j in range(n_local_submeshes):
             o_pg = o_prim_groups + 0x40 * submesh_idx
             n_tris_sub = _U32(data, o_pg + 0x14)[0]
             pg_flags = _U32(data, o_pg + 0x1C)[0]
             i_material = _U32(data, o_pg + 0x28)[0]
+            if use_slots and i_material in replaceable_mat_indices:
+                slot_mat = slot_materials.get(_U32(data, o_pg + 0x20)[0])
+                if slot_mat is not None:
+                    if slot_mat not in batch_mats:
+                        batch_mats.append(slot_mat)
+                    i_material = batch_mats.index(slot_mat)
+                    slot_used = True
             submesh_idx += 1
             if n_tris_sub > 0:
                 end_tri = min(len(batch_tris), tri_cursor + n_tris_sub)
@@ -389,6 +407,15 @@ def read_rendermodel(
         else:
             tris = batch_tris
             poly_mats = np.zeros(len(tris), dtype=np.int32)
+
+        if slot_used:
+            # Drop placeholder materials that slot materials replaced everywhere in this batch
+            used = np.unique(poly_mats)
+            used = used[(used >= 0) & (used < len(batch_mats))]
+            remap = np.zeros(len(batch_mats), dtype=np.int32)
+            remap[used] = np.arange(len(used), dtype=np.int32)
+            poly_mats = remap[np.clip(poly_mats, 0, len(batch_mats) - 1)]
+            batch_mats = [batch_mats[int(i)] for i in used]
 
         raw_verts = np.frombuffer(
             data, dtype=np.uint8, count=n_vertices * i_stride, offset=o_vertices
@@ -422,7 +449,7 @@ def read_rendermodel(
             uv_layers=uv_layers,
             color_layers=color_layers,
             poly_mats=poly_mats,
-            materials=materials,
+            materials=batch_mats,
             scale=scale,
         )
 
@@ -711,6 +738,8 @@ def load_rendermesh_section(
     scale: float = 1.0,
     import_lods: bool = False,
     material_overrides: dict[int, Reference] | None = None,
+    slot_materials: dict[int, bpy.types.Material] | None = None,
+    replaceable_mat_indices: set[int] | None = None,
 ) -> list[tuple[bpy.types.Mesh, bpy.types.Object | None]]:
     """Dispatch a typeid 12 section (subtype 26 RenderModel or subtype 24 RenderTerrain)."""
     if sec.typeid != 12:
@@ -733,6 +762,8 @@ def load_rendermesh_section(
             collection=collection,
             scale=scale,
             import_lods=import_lods,
+            slot_materials=slot_materials,
+            replaceable_mat_indices=replaceable_mat_indices,
         )
 
     if sec.subtypeid == 24:
