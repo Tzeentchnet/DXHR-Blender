@@ -27,6 +27,7 @@ _U32 = struct.Struct("<I").unpack_from
 _U16 = struct.Struct("<H").unpack_from
 _HH = struct.Struct("<HH").unpack_from
 _ANIM_ENTRY = struct.Struct("<HHII").unpack_from
+_II = struct.Struct("<II").unpack_from
 _KIT_53_SIG = b"\x01\x00\x53\x00\x0b\xb0\x00\x00"
 
 MODEL_PERMUTATION_ITEMS = (
@@ -334,6 +335,101 @@ def _material_is_placeholder(
     return True
 
 
+# Object state-machine "set material" action: (-1, 0, 0, 1, slot, MaterialBlob s_id), all u32
+_SET_SLOT_MATERIAL_SIG = struct.pack("<4I", 0xFFFFFFFF, 0, 0, 1)
+
+
+def _collect_slot_material_ids(sections) -> dict[int, int]:
+    """Map PrimGroup material slots to MaterialBlob IDs from an Object DRM's DTP actions.
+
+    Props such as rail_turret_a ship RenderModels whose only material is a black placeholder;
+    the Object's state machine assigns the real materials per PrimGroup slot (+0x20). A slot
+    set by several actions (e.g. an indicator light per AI state) keeps the first one found.
+    """
+    mat_ids: set[int] = set()
+    dtps: list[Section] = []
+    for sec in sections:
+        if sec.typeid == 10:
+            mat_ids.add(sec.s_id)
+        elif sec.typeid == 7:
+            dtps.append(sec)
+    slots: dict[int, int] = {}
+    for sec in dtps:
+        data = sec.payload
+        o = data.find(_SET_SLOT_MATERIAL_SIG)
+        while o != -1:
+            if o % 4 == 0 and o + 24 <= len(data):
+                slot, mid = _II(data, o + 16)
+                if 0 < slot < 0x100 and mid in mat_ids:
+                    slots.setdefault(slot, mid)
+            o = data.find(_SET_SLOT_MATERIAL_SIG, o + 4)
+    return slots
+
+
+def _material_has_only_dummy_textures(sections, m_sec: Section) -> bool:
+    """Return True if a MaterialBlob's color pass samples local textures that are all <=32px.
+
+    Stricter than `_material_is_placeholder`: texture-less materials (glows, render-to-texture
+    screens) are real materials and must not be replaced by slot materials.
+    """
+    mref = Reference(sections, m_sec, 0)
+    for idx in (3, 8, 4, 1):
+        sub = mref.deref(0x4C + 4 * idx)
+        if not isinstance(sub, Reference):
+            continue
+        end_a = sub.u8(0x16)
+        tx = sub.deref(0x18)
+        if end_a == 0 or not isinstance(tx, Reference):
+            return False
+        for ri in range(end_a):
+            if tx.offset + (ri + 1) * 16 > len(tx.section.payload):
+                return False
+            tr = tx.deref(ri * 16)
+            tid = tr.get_id() if isinstance(tr, Reference) else tx.u32(ri * 16)
+            tres = _find_section(sections, 5, tid)
+            if tres is None or len(tres.payload) < 20:
+                return False
+            w, h = _HH(tres.payload, 0x10)
+            if max(w, h) > 32:
+                return False
+        return True
+    return False
+
+
+def _find_section(sections, typeid: int, s_id: int) -> Section | None:
+    if hasattr(sections, "get"):
+        res = sections.get((typeid, s_id))
+        return res[1] if res is not None else None
+    for sec in sections:
+        if sec.typeid == typeid and sec.s_id == s_id:
+            return sec
+    return None
+
+
+def _resolve_slot_materials(
+    rmesh_ref: Reference,
+    slot_ids: dict[int, int],
+    mat_reg: MaterialRegistry,
+    basename: str,
+) -> tuple[dict[int, bpy.types.Material] | None, set[int] | None]:
+    """Return (slot -> Material, placeholder material indices) for one RenderModel."""
+    if not slot_ids or rmesh_ref.section.typeid != 12 or rmesh_ref.section.subtypeid != 26:
+        return None, None
+    replaceable: set[int] = set()
+    for i, sid in enumerate(_resolve_section_material_ids(rmesh_ref.section, 0x08)):
+        res = _find_material_section(rmesh_ref.sections, sid)
+        if res is not None and _material_has_only_dummy_textures(res[0], res[1]):
+            replaceable.add(i)
+    if not replaceable:
+        return None, None
+    slot_mats: dict[int, bpy.types.Material] = {}
+    for slot, mid in slot_ids.items():
+        res = _find_material_section(rmesh_ref.sections, mid)
+        if res is not None and not _material_has_only_dummy_textures(res[0], res[1]):
+            slot_mats[slot] = mat_reg.get_or_create(Reference(res[0], res[1], 0), basename)
+    return (slot_mats or None), replaceable
+
+
 def _is_placeholder_character_rig(sections, dtp_ref: Reference) -> bool:
     """Return True if an Object DRM is a base archetype with an empty kit and placeholder slot materials."""
     if dtp_ref.offset + 0x108 > len(dtp_ref.section.payload):
@@ -555,6 +651,8 @@ def _import_object_models(
     if not valid_models:
         return result
 
+    slot_material_ids = _collect_slot_material_ids(dtp_ref.sections)
+
     if model_permutations == "PRIMARY_ONLY":
         selected_models = [valid_models[0]]
     else:
@@ -598,6 +696,9 @@ def _import_object_models(
 
         rm_name = basename if not has_multiple else f"{basename}_m{mi}"
         head_overrides = kit_info.head_overrides if (mi == 0 and kit_info is not None) else None
+        slot_mats, replaceable = _resolve_slot_materials(
+            rmesh_ref, slot_material_ids, mat_reg, basename
+        )
         built = load_rendermesh_section(
             context,
             rmesh_ref.sections,
@@ -610,6 +711,8 @@ def _import_object_models(
             scale=scale,
             import_lods=import_lods,
             material_overrides=head_overrides,
+            slot_materials=slot_mats,
+            replaceable_mat_indices=replaceable,
         )
         imported_rm_ids.add(rmesh_ref.section.s_id)
         for mesh, mobj in built:
