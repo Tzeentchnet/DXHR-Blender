@@ -187,6 +187,15 @@ class DXHR_OT_import_model(bpy.types.Operator, ImportHelper):
         items=MODEL_PERMUTATION_ITEMS,
         default="COLLECTIONS",
     )
+    split_by_bone: BoolProperty(
+        name="Separate Parts by Bone",
+        description=(
+            "Split each mesh into one object per bone. Rigid parts (e.g. turret base, head, "
+            "barrels) are parented to their bone with the origin at the pivot and become the bone's "
+            "custom shape, so clicking a part in Pose Mode selects its bone"
+        ),
+        default=False,
+    )
 
     def invoke(self, context: bpy.types.Context, event: bpy.types.Event):
         if not self.properties.is_property_set("scale"):
@@ -210,6 +219,7 @@ class DXHR_OT_import_model(bpy.types.Operator, ImportHelper):
                 import_skeleton=self.import_skeleton,
                 import_linked_meshes=self.import_linked_meshes,
                 model_permutations=self.model_permutations,
+                split_by_bone=self.split_by_bone,
             )
             self.report(
                 {"INFO"},
@@ -233,6 +243,7 @@ class DXHR_OT_import_model(bpy.types.Operator, ImportHelper):
                 import_skeleton=self.import_skeleton,
                 import_linked_meshes=self.import_linked_meshes,
                 model_permutations=self.model_permutations,
+                split_by_bone=self.split_by_bone,
             )
         else:
             res = import_standalone_drm_file(
@@ -242,6 +253,7 @@ class DXHR_OT_import_model(bpy.types.Operator, ImportHelper):
                 import_lods=self.import_lods,
                 import_skeleton=self.import_skeleton,
                 model_permutations=self.model_permutations,
+                split_by_bone=self.split_by_bone,
             )
         self.report({"INFO"}, f"Imported {len(res.meshes)} mesh(es)")
         return {"FINISHED"}
@@ -394,6 +406,7 @@ class DXHR_OT_browser_import(bpy.types.Operator):
                 import_skeleton=props.import_skeleton,
                 import_linked_meshes=props.import_linked_meshes,
                 model_permutations=props.model_permutations,
+                split_by_bone=props.split_by_bone,
             )
             self.report({"INFO"}, f"Imported {len(res.meshes)} mesh(es) from {drm_path}")
         elif self.mode == "LEVEL":

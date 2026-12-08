@@ -7,6 +7,7 @@ from typing import Sequence
 
 import bpy
 import numpy as np
+from mathutils import Matrix
 
 from ..core.drm import MissingReference, Reference, Section
 from .materials import MaterialRegistry
@@ -301,6 +302,121 @@ def _resolve_section_materials(
     return mats
 
 
+def _decode_skin(
+    raw_verts: np.ndarray, layout: dict[str, tuple[int, int]], n_bones: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return per-vertex (local bone index, weight) influence arrays, shape (n_verts, k).
+
+    Invalid influences carry weight 0. Meshes without SkinIndices bind fully to local bone 0.
+    """
+    n = raw_verts.shape[0]
+    if "SkinWeights" in layout and "SkinIndices" in layout:
+        weights = _read_attr_numpy(raw_verts, *layout["SkinWeights"])
+        sk_idx = _read_attr_numpy(raw_verts, *layout["SkinIndices"])
+        # Determine whether 4th weight channel carries valid skinning weight
+        n_comp = (
+            4
+            if (
+                weights.shape[1] >= 4
+                and np.any(weights[:, 3] > 0.001)
+                and np.max(sk_idx[:, 3]) < n_bones
+            )
+            else 3
+        )
+        idx = sk_idx[:, :n_comp].astype(np.int32)
+        w = weights[:, :n_comp].astype(np.float32)
+        invalid = (w <= 1e-4) | (idx < 0) | (idx >= n_bones)
+    elif "SkinIndices" in layout:
+        # Rigid per-vertex skinning: SkinIndices without SkinWeights
+        idx = _read_attr_numpy(raw_verts, *layout["SkinIndices"])[:, :1].astype(np.int32)
+        w = np.ones((n, 1), dtype=np.float32)
+        invalid = (idx < 0) | (idx >= n_bones)
+    else:
+        return np.zeros((n, 1), dtype=np.int32), np.ones((n, 1), dtype=np.float32)
+    idx = np.where(invalid, 0, idx)
+    w = np.where(invalid, 0.0, w).astype(np.float32)
+    return idx, w
+
+
+def _assign_skin(
+    mobj: bpy.types.Object,
+    armature_object: bpy.types.Object,
+    bone_indices: Sequence[int],
+    infl_idx: np.ndarray,
+    infl_w: np.ndarray,
+) -> None:
+    """Create bone vertex groups from influence arrays and add an Armature modifier."""
+    vgroups = [mobj.vertex_groups.new(name=f"bone{bi}") for bi in bone_indices]
+    for c in range(infl_idx.shape[1]):
+        w_col = infl_w[:, c]
+        idx_col = infl_idx[:, c]
+        nz_verts = np.nonzero(w_col > 0.0)[0]
+        if nz_verts.size == 0:
+            continue
+        local_bis = idx_col[nz_verts]
+        for local_bi in np.unique(local_bis):
+            vg = vgroups[int(local_bi)]
+            sel = nz_verts[local_bis == local_bi]
+            sel_w = w_col[sel]
+            if np.all(sel_w == 1.0):
+                vg.add(sel.tolist(), 1.0, "ADD")
+                continue
+            for vi, wv in zip(sel.tolist(), sel_w.tolist()):
+                vg.add((vi,), wv, "ADD")
+    mobj.parent = armature_object
+    mod = mobj.modifiers.new(name="Armature", type="ARMATURE")
+    mod.object = armature_object
+
+
+def _parent_to_bone(
+    mobj: bpy.types.Object, armature_object: bpy.types.Object, bone: bpy.types.Bone
+) -> None:
+    """Bone-parent a rigid part whose mesh origin sits at the bone head (armature space).
+
+    The parent inverse cancels the bone's rest matrix, so at rest the part stays in place with
+    its location at the bone head and zero rotation; posing the bone moves it rigidly.
+    """
+    mobj.parent = armature_object
+    mobj.parent_type = "BONE"
+    mobj.parent_bone = bone.name
+    mobj.matrix_parent_inverse = (
+        bone.matrix_local @ Matrix.Translation((0.0, bone.length, 0.0))
+    ).inverted()
+    mobj.location = bone.head_local
+
+
+def _use_part_as_bone_shape(
+    armature_object: bpy.types.Object, bone: bpy.types.Bone, mobj: bpy.types.Object
+) -> None:
+    """Display a rigid part as its bone's custom shape so clicking it in Pose Mode selects the bone.
+
+    The part mesh is in armature axes relative to the bone head; the shape rotation cancels the
+    bone's rest orientation so the shape overlays the part exactly. The largest part wins when
+    several parts share a bone. Drawn as wireframe to avoid z-fighting with the part itself.
+    """
+    pbone = armature_object.pose.bones.get(bone.name)
+    if pbone is None:
+        return
+    cur = pbone.custom_shape
+    if cur is not None and cur.type == "MESH" and len(cur.data.vertices) >= len(mobj.data.vertices):
+        return
+    pbone.custom_shape = mobj
+    pbone.use_custom_shape_bone_size = False
+    pbone.custom_shape_scale_xyz = (1.0, 1.0, 1.0)
+    pbone.custom_shape_translation = (0.0, 0.0, 0.0)
+    pbone.custom_shape_rotation_euler = bone.matrix_local.to_3x3().inverted().to_euler()
+    bone.show_wire = True
+
+
+def _split_tris_by_bone(
+    tris: np.ndarray, infl_idx: np.ndarray, infl_w: np.ndarray
+) -> np.ndarray:
+    """Return each triangle's local bone: the dominant bone shared by most of its corners."""
+    dom = infl_idx[np.arange(len(infl_idx)), np.argmax(infl_w, axis=1)]
+    d0, d1, d2 = dom[tris[:, 0]], dom[tris[:, 1]], dom[tris[:, 2]]
+    return np.where(d1 == d2, d1, d0)
+
+
 def read_rendermodel(
     context: bpy.types.Context,
     basename: str,
@@ -314,12 +430,17 @@ def read_rendermodel(
     import_lods: bool = False,
     slot_materials: dict[int, bpy.types.Material] | None = None,
     replaceable_mat_indices: set[int] | None = None,
+    split_by_bone: bool = False,
 ) -> list[tuple[bpy.types.Mesh, bpy.types.Object | None]]:
     """Parse a CDC 'Mesh' (ModelData) blob and build Blender meshes (NumPy accelerated).
 
     `slot_materials` maps a PrimGroup material slot (+0x20) to the material the owning Object
     assigns to it. A PrimGroup takes its slot material only when its own material index (+0x28)
     is in `replaceable_mat_indices` (placeholder materials the game always swaps out).
+
+    `split_by_bone` splits each batch into one object per dominant bone. A part bound fully to
+    one bone is bone-parented with its origin at the bone head (no modifier), so it can be
+    selected and posed on its own; blended parts keep vertex groups and an Armature modifier.
     """
     if len(data) < 0x80 or data[:4] != b"Mesh":
         return []
@@ -440,81 +561,69 @@ def read_rendermodel(
                 c_vals = _read_attr_numpy(raw_verts, *layout[cname])
                 color_layers.append((cname, c_vals))
 
+        has_skin = n_bones > 0 and ("SkinIndices" in layout or n_bones == 1)
+        bone_indices: list[int] = []
+        infl_idx = infl_w = None
+        if has_skin:
+            bone_indices = [_U32(data, o_bone_idxs + 4 * k)[0] for k in range(n_bones)]
+            infl_idx, infl_w = _decode_skin(raw_verts, layout, n_bones)
+
+        # (name, local bone or None, vertex subset or None, tris, poly_mats)
+        pieces: list[tuple[str, int | None, np.ndarray | None, np.ndarray, np.ndarray]] = []
         mesh_name = f"{basename}_{batch_i}"
-        mesh = _build_blender_mesh(
-            mesh_name,
-            positions,
-            tris,
-            normals=normals,
-            uv_layers=uv_layers,
-            color_layers=color_layers,
-            poly_mats=poly_mats,
-            materials=batch_mats,
-            scale=scale,
-        )
+        if split_by_bone and infl_idx is not None:
+            in_range = np.all(tris < n_vertices, axis=1)
+            tris, poly_mats = tris[in_range], poly_mats[in_range]
+            tri_bone = _split_tris_by_bone(tris, infl_idx, infl_w)
+            for local_b in np.unique(tri_bone).tolist():
+                sel = tri_bone == local_b
+                sub_tris = tris[sel]
+                used = np.unique(sub_tris)
+                pieces.append((
+                    f"{mesh_name}_bone{bone_indices[local_b]}",
+                    local_b,
+                    used,
+                    np.searchsorted(used, sub_tris).astype(np.int32),
+                    poly_mats[sel],
+                ))
+        else:
+            pieces.append((mesh_name, None, None, tris, poly_mats))
 
-        mobj = None
-        if instantiate:
-            mobj = bpy.data.objects.new(mesh_name, mesh)
-            target_coll.objects.link(mobj)
+        for piece_name, local_b, used, p_tris, p_mats in pieces:
+            def _sub(arr: np.ndarray) -> np.ndarray:
+                return arr if used is None else arr[used]
 
-            if (
-                armature_object is not None
-                and n_bones > 0
-                and ("SkinIndices" in layout or n_bones == 1)
-            ):
-                bone_indices = [
-                    _U32(data, o_bone_idxs + 4 * k)[0] for k in range(n_bones)
-                ]
-                vgroups = [
-                    mobj.vertex_groups.new(name=f"bone{bi}") for bi in bone_indices
-                ]
-                if "SkinWeights" in layout and "SkinIndices" in layout:
-                    weights = _read_attr_numpy(raw_verts, *layout["SkinWeights"])
-                    sk_idx = _read_attr_numpy(raw_verts, *layout["SkinIndices"])
+            mesh = _build_blender_mesh(
+                piece_name,
+                _sub(positions),
+                p_tris,
+                normals=_sub(normals) if normals is not None else None,
+                uv_layers=[(n, _sub(a), s) for n, a, s in uv_layers],
+                color_layers=[(n, _sub(a)) for n, a in color_layers],
+                poly_mats=p_mats,
+                materials=batch_mats,
+                scale=scale,
+            )
 
-                    # Determine whether 4th weight channel carries valid skinning weight
-                    n_comp = (
-                        4
-                        if (
-                            weights.shape[1] >= 4
-                            and np.any(weights[:, 3] > 0.001)
-                            and np.max(sk_idx[:, 3]) < n_bones
-                        )
-                        else 3
-                    )
-                    for c in range(n_comp):
-                        w_col = weights[:, c]
-                        idx_col = sk_idx[:, c]
-                        nz_mask = (w_col > 1e-4) & (idx_col >= 0) & (idx_col < n_bones)
-                        nz_verts = np.nonzero(nz_mask)[0]
-                        if nz_verts.size == 0:
-                            continue
-                        # Group by local bone index to batch vertex_group.add calls
-                        local_bis = idx_col[nz_verts]
-                        for local_bi in np.unique(local_bis):
-                            vg = vgroups[int(local_bi)]
-                            sel = nz_verts[local_bis == local_bi]
-                            for vi, wv in zip(sel.tolist(), w_col[sel].tolist()):
-                                vg.add((vi,), wv, "ADD")
-                elif "SkinIndices" in layout:
-                    # Rigid per-vertex skinning: SkinIndices without SkinWeights
-                    sk_idx = _read_attr_numpy(raw_verts, *layout["SkinIndices"])[:, 0]
-                    valid_mask = (sk_idx >= 0) & (sk_idx < n_bones)
-                    valid_verts = np.nonzero(valid_mask)[0]
-                    local_bis = sk_idx[valid_verts]
-                    for local_bi in np.unique(local_bis):
-                        vg = vgroups[int(local_bi)]
-                        sel = valid_verts[local_bis == local_bi]
-                        vg.add(sel.tolist(), 1.0, "REPLACE")
-                else:
-                    vgroups[0].add(list(range(n_vertices)), 1.0, "REPLACE")
+            mobj = None
+            if instantiate:
+                mobj = bpy.data.objects.new(piece_name, mesh)
+                target_coll.objects.link(mobj)
 
-                mobj.parent = armature_object
-                mod = mobj.modifiers.new(name="Armature", type="ARMATURE")
-                mod.object = armature_object
+                if armature_object is not None and infl_idx is not None:
+                    p_idx, p_w = _sub(infl_idx), _sub(infl_w)
+                    bone = None
+                    if local_b is not None and not np.any((p_idx != local_b) & (p_w > 0.0)):
+                        bone = armature_object.data.bones.get(f"bone{bone_indices[local_b]}")
+                    if bone is not None:
+                        mesh.transform(Matrix.Translation(-bone.head_local))
+                        mesh.update()
+                        _parent_to_bone(mobj, armature_object, bone)
+                        _use_part_as_bone_shape(armature_object, bone, mobj)
+                    else:
+                        _assign_skin(mobj, armature_object, bone_indices, p_idx, p_w)
 
-        results.append((mesh, mobj))
+            results.append((mesh, mobj))
 
     return results
 
@@ -740,6 +849,7 @@ def load_rendermesh_section(
     material_overrides: dict[int, Reference] | None = None,
     slot_materials: dict[int, bpy.types.Material] | None = None,
     replaceable_mat_indices: set[int] | None = None,
+    split_by_bone: bool = False,
 ) -> list[tuple[bpy.types.Mesh, bpy.types.Object | None]]:
     """Dispatch a typeid 12 section (subtype 26 RenderModel or subtype 24 RenderTerrain)."""
     if sec.typeid != 12:
@@ -764,6 +874,7 @@ def load_rendermesh_section(
             import_lods=import_lods,
             slot_materials=slot_materials,
             replaceable_mat_indices=replaceable_mat_indices,
+            split_by_bone=split_by_bone,
         )
 
     if sec.subtypeid == 24:

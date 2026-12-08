@@ -627,6 +627,7 @@ def _import_object_models(
     instantiate: bool,
     model_permutations: str = "COLLECTIONS",
     requested_drm: str | None = None,
+    split_by_bone: bool = False,
 ) -> ImportedModelResult:
     """Import an Object (typeid 11) DTP model array, skeleton, and linked kit parts."""
     result = ImportedModelResult()
@@ -710,6 +711,7 @@ def _import_object_models(
             collection=model_coll,
             scale=scale,
             import_lods=import_lods,
+            split_by_bone=split_by_bone,
             material_overrides=head_overrides,
             slot_materials=slot_mats,
             replaceable_mat_indices=replaceable,
@@ -736,6 +738,7 @@ def _import_object_models(
                     collection=model_coll,
                     scale=scale,
                     import_lods=import_lods,
+                    split_by_bone=split_by_bone,
                     material_overrides=part.material_overrides,
                 )
                 for mesh, mobj in part_built:
@@ -780,6 +783,7 @@ def import_model_from_db(
     import_linked_meshes: bool = True,
     instantiate: bool = True,
     model_permutations: str = "COLLECTIONS",
+    split_by_bone: bool = False,
     _name_override: str | None = None,
     _allow_derived_fallback: bool = True,
     _requested_drm: str | None = None,
@@ -816,6 +820,7 @@ def import_model_from_db(
                     import_linked_meshes=import_linked_meshes,
                     instantiate=instantiate,
                     model_permutations=model_permutations,
+                    split_by_bone=split_by_bone,
                     _name_override=basename,
                     _allow_derived_fallback=False,
                     _requested_drm=drm_path,
@@ -856,6 +861,7 @@ def import_model_from_db(
                 instantiate=instantiate,
                 model_permutations=model_permutations,
                 requested_drm=_requested_drm,
+                split_by_bone=split_by_bone,
             )
 
     if _is_kit_root_section(sections, root_sec):
@@ -935,6 +941,7 @@ def import_model_from_db(
                 collection=target_coll,
                 scale=scale,
                 import_lods=import_lods,
+                split_by_bone=split_by_bone,
                 material_overrides=kit_info.head_overrides,
             )
             for mesh, mobj in head_built:
@@ -957,6 +964,7 @@ def import_model_from_db(
                 collection=target_coll,
                 scale=scale,
                 import_lods=import_lods,
+                split_by_bone=split_by_bone,
                 material_overrides=part.material_overrides,
             )
             for mesh, mobj in part_built:
@@ -995,6 +1003,7 @@ def import_model_from_db(
                 collection=target_coll,
                 scale=scale,
                 import_lods=import_lods,
+            split_by_bone=split_by_bone,
             )
             for mesh, mobj in built:
                 result.meshes.append(mesh)
@@ -1012,6 +1021,7 @@ def import_standalone_drm_file(
     import_lods: bool = False,
     import_skeleton: bool = True,
     model_permutations: str = "COLLECTIONS",
+    split_by_bone: bool = False,
 ) -> ImportedModelResult:
     """Import a standalone .drm file from disk without needing a BIGFILE."""
     with open(filepath, "rb") as f:
@@ -1051,6 +1061,7 @@ def import_standalone_drm_file(
                 import_linked_meshes=True,
                 instantiate=True,
                 model_permutations=model_permutations,
+                split_by_bone=split_by_bone,
             )
             if obj_res.meshes or obj_res.armatures:
                 return obj_res
@@ -1088,6 +1099,7 @@ def import_standalone_drm_file(
                 armature_object=arm_obj,
                 scale=scale,
                 import_lods=import_lods,
+                split_by_bone=split_by_bone,
                 material_overrides=part.material_overrides,
             )
             for mesh, mobj in part_built:
@@ -1120,6 +1132,7 @@ def import_standalone_drm_file(
                 armature_object=arm_obj,
                 scale=scale,
                 import_lods=import_lods,
+            split_by_bone=split_by_bone,
             )
             for mesh, mobj in built:
                 result.meshes.append(mesh)
