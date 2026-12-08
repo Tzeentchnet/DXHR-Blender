@@ -2,6 +2,19 @@
 
 A Blender 5.2+ add-on / extension to import **Deus Ex: Human Revolution (Director's Cut)** models, skeletons, animations, materials, textures, and levels directly from `BIGFILE.000`..`BIGFILE.008` or unpacked `pc-w/` directories.
 
+## Gallery
+
+All shots are headless Blender 5.2 EEVEE renders of the importer's output, with no manual material fixes (models imported with the primary permutation only).
+
+| | |
+|:---:|:---:|
+| ![Adam Jensen](docs/images/character_jensen.png) | ![Lawrence Barrett, posed by an imported animation](docs/images/character_barrett.png) |
+| **Character**: `cinematic_adamjensen_commando` (skinned mesh, armature, shader-driven materials) | **Animation**: `npc_barrett` posed mid-clip by an imported `AnimFragment` action |
+| ![Combat rifle](docs/images/weapon_combatrifle.png) | ![Floor turret](docs/images/turret_floor.png) |
+| **Weapon**: `weapon_combatrifle_npc` | **Separate Parts by Bone**: `turret_floor` split into bone-parented parts |
+| ![Chiron Building lobby](docs/images/level_det_adam_apt_a.png) | ![Detroit hub, full map](docs/images/map_det_city.png) |
+| **Level / Unit**: `det_adam_apt_a` (Chiron Building lobby; ceilings hidden for the shot) | **Import Full Map**: all 19 units of `det_city` (58k objects; light cards, trigger planes and skyline backdrops hidden for the shot) |
+
 ## Features
 - **Direct BIGFILE & CDRM Support**: Reads multi-volume `BIGFILE.000`..`008` archives and `CDRM` zlib-compressed `.drm` sections without requiring external extraction.
 - **Blender 5.2 Direct Texture Importing**: Converts `PCD9` textures directly in memory and packs DDS blobs via `Image.pack(data=..., data_len=...)` with zero temporary disk files, plus NumPy fallback decoding for specialized formats.
@@ -13,7 +26,7 @@ A Blender 5.2+ add-on / extension to import **Deus Ex: Human Revolution (Directo
 - **3D View BIGFILE Browser**: Searchable sidebar panel (`View3D > N-Panel > DXHR`) backed by the Director's Cut filelist, with Levels / Characters & Objects / IMF Props / Animations categories. DRMs with nothing importable (shader libraries, cinematic streams, credits images, database tables) are hidden unless the eye toggle is on. The classification comes from `io_scene_dxhr/data/drm_index_dc.txt.gz`, regenerated with `python docs/build_drm_index.py <game dir>`.
 
 ## Installation (Blender 5.2)
-1. Install `dist/io_scene_dxhr-1.0.10.zip` via **Edit > Preferences > Get Extensions > Install from Disk...** (or drag the zip into Blender). To rebuild it: `blender --command extension build --source-dir io_scene_dxhr --output-dir dist`.
+1. Install `dist/io_scene_dxhr-1.0.11.zip` via **Edit > Preferences > Get Extensions > Install from Disk...** (or drag the zip into Blender). To rebuild it: `blender --command extension build --source-dir io_scene_dxhr --output-dir dist`.
 2. Enable **Deus Ex: Human Revolution Importer** and set **DXHR Game Directory** to your installation folder containing `BIGFILE.000` (or an unpacked `pc-w/` folder). Left empty, the addon uses a Steam install it finds automatically (the magnifier button next to the field fills it in).
 3. Use **File > Import > Deus Ex: HR ...** or the **DXHR** sidebar tab in the 3D Viewport.
 
