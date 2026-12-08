@@ -2,6 +2,8 @@
 
 A Blender 5.2+ add-on / extension to import **Deus Ex: Human Revolution (Director's Cut)** models, skeletons, animations, materials, textures, and levels directly from `BIGFILE.000`..`BIGFILE.008` or unpacked `pc-w/` directories.
 
+**[Download the latest release](https://github.com/Tzeentchnet/DXHR-Blender/releases/latest)** · Requires Blender 5.2+ and your own copy of the game.
+
 ## Gallery
 
 All shots are headless Blender 5.2 EEVEE renders of the importer's output, with no manual material fixes (models imported with the primary permutation only).
@@ -26,7 +28,7 @@ All shots are headless Blender 5.2 EEVEE renders of the importer's output, with 
 - **3D View BIGFILE Browser**: Searchable sidebar panel (`View3D > N-Panel > DXHR`) backed by the Director's Cut filelist, with Levels / Characters & Objects / IMF Props / Animations categories. DRMs with nothing importable (shader libraries, cinematic streams, credits images, database tables) are hidden unless the eye toggle is on. The classification comes from `io_scene_dxhr/data/drm_index_dc.txt.gz`, regenerated with `python docs/build_drm_index.py <game dir>`.
 
 ## Installation (Blender 5.2)
-1. Install `dist/io_scene_dxhr-1.0.12.zip` via **Edit > Preferences > Get Extensions > Install from Disk...** (or drag the zip into Blender). To rebuild it: `blender --command extension build --source-dir io_scene_dxhr --output-dir dist`.
+1. Download `io_scene_dxhr-1.0.12.zip` from the [latest release](https://github.com/Tzeentchnet/DXHR-Blender/releases/latest) (also kept in [`dist/`](dist/)) and install it via **Edit > Preferences > Get Extensions > Install from Disk...** (or drag the zip into Blender). To rebuild it: `blender --command extension build --source-dir io_scene_dxhr --output-dir dist`.
 2. Enable **Deus Ex: Human Revolution Importer** and set **DXHR Game Directory** to your installation folder containing `BIGFILE.000` (or an unpacked `pc-w/` folder). Left empty, the addon uses a Steam install it finds automatically (the magnifier button next to the field fills it in).
 3. Use **File > Import > Deus Ex: HR ...** or the **DXHR** sidebar tab in the 3D Viewport.
 
@@ -35,3 +37,9 @@ All shots are headless Blender 5.2 EEVEE renders of the importer's output, with 
 - [Documentation Index](docs/README.md)
 - [DX11 Shader Audit & Extension Guide](docs/shader-audit-and-extension.md) (plus runnable [`docs/audit_shaders.py`](docs/audit_shaders.py))
 - [DXHR File & Archive Formats Reference](docs/file-and-archive-formats.md)
+
+## License & Disclaimer
+
+Released under the [GNU GPL v3.0 or later](LICENSE), as declared in `blender_manifest.toml`.
+
+This is an unofficial fan project, not affiliated with or endorsed by Eidos-Montréal or Square Enix. No game assets are included: the add-on reads files from a copy of *Deus Ex: Human Revolution – Director's Cut* that you own. *Deus Ex* and all related assets are trademarks and property of their respective owners.
