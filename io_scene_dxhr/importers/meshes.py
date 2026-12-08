@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import functools
 import struct
-from typing import Sequence
+from typing import Callable, Sequence, TypeVar
 
 import bpy
 import numpy as np
@@ -83,6 +84,67 @@ def _read_attr_numpy(
     raise ValueError(f"Unsupported vertex attribute format: {fmt}")
 
 
+_F = TypeVar("_F", bound=Callable)
+
+# `Mesh.materials.append` (and slot assignment) makes Blender check the material slots of
+# every object in the file, so on a full map (58k objects, ~690k slots) appending costs more
+# than everything else in the import. Meshes repeat the same slot lists (terrain chunks share
+# 19-60 slot lists), so each distinct list is appended once to an empty template mesh and
+# new meshes are copies of it; copying an ID doesn't scan objects. Templates live for one
+# top-level import call (see `uses_slot_templates`) and are removed when it returns.
+_slot_templates: dict[tuple[int, ...], bpy.types.Mesh] = {}
+_slot_template_depth = 0
+
+
+def uses_slot_templates(fn: _F) -> _F:
+    """Let meshes built during `fn` be copied from slot templates, removed when the outermost call returns."""
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        global _slot_template_depth
+        _slot_template_depth += 1
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _slot_template_depth -= 1
+            if _slot_template_depth == 0:
+                templates = []
+                for tmpl in _slot_templates.values():
+                    try:
+                        tmpl.name  # noqa: B018 - raises ReferenceError if already removed
+                        templates.append(tmpl)
+                    except ReferenceError:
+                        pass
+                _slot_templates.clear()
+                # One pass over the file; `meshes.remove` per template rescans it every call.
+                if templates:
+                    bpy.data.batch_remove(templates)
+
+    return wrapper  # type: ignore[return-value]
+
+
+def _new_mesh_with_materials(
+    name: str, materials: Sequence[bpy.types.Material | None] | None
+) -> bpy.types.Mesh:
+    if not materials:
+        return bpy.data.meshes.new(name)
+    if _slot_template_depth == 0:
+        mesh = bpy.data.meshes.new(name)
+        for mat in materials:
+            mesh.materials.append(mat)
+        return mesh
+    key = tuple(m.as_pointer() if m is not None else 0 for m in materials)
+    tmpl = _slot_templates.get(key)
+    if tmpl is None:
+        tmpl = bpy.data.meshes.new("dxhr_slot_template")
+        for mat in materials:
+            tmpl.materials.append(mat)
+        _slot_templates[key] = tmpl
+    mesh = tmpl.copy()
+    mesh.name = name
+    return mesh
+
+
 def _build_blender_mesh(
     name: str,
     positions: np.ndarray,
@@ -95,10 +157,8 @@ def _build_blender_mesh(
     scale: float = 1.0,
 ) -> bpy.types.Mesh:
     """Create a Blender 5.2 Mesh populated purely via NumPy and foreach_set."""
-    mesh = bpy.data.meshes.new(name)
-
     if positions.size == 0 or tris.size == 0:
-        return mesh
+        return bpy.data.meshes.new(name)
 
     # Filter degenerate triangles
     valid = (
@@ -114,7 +174,7 @@ def _build_blender_mesh(
         poly_mats = poly_mats[valid]
 
     if tris.size == 0:
-        return mesh
+        return bpy.data.meshes.new(name)
 
     # Filter duplicate faces (same sorted vertex triple) while preserving face order
     sorted_tris = np.sort(tris, axis=1)
@@ -129,6 +189,7 @@ def _build_blender_mesh(
     n_tris = len(tris)
     n_loops = n_tris * 3
 
+    mesh = _new_mesh_with_materials(name, materials)
     coords = positions[:, :3].astype(np.float32, copy=True)
     if scale != 1.0:
         coords *= scale
@@ -147,9 +208,6 @@ def _build_blender_mesh(
     mesh.polygons.foreach_set("loop_total", loop_totals)
     mesh.polygons.foreach_set("use_smooth", np.ones(n_tris, dtype=bool))
 
-    if materials:
-        for mat in materials:
-            mesh.materials.append(mat)
     if poly_mats is not None and len(poly_mats) == n_tris:
         max_mat = max(0, len(mesh.materials) - 1)
         clamped = np.clip(poly_mats.astype(np.int32), 0, max_mat)
@@ -291,7 +349,7 @@ def _resolve_section_materials(
                 if mat_slot_id > 0 and mat_slot_id in material_overrides:
                     mat = mat_registry.get_or_create(material_overrides[mat_slot_id], basename)
         if mat is None:
-            mat = mat_registry.materials.get(sid)
+            mat = mat_registry.lookup(sid)
         if mat is None and res is not None:
             m_secs, m_sec = res
             mat = mat_registry.get_or_create(Reference(m_secs, m_sec, 0), basename)

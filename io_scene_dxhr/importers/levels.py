@@ -15,7 +15,7 @@ import mathutils
 
 from ..core.drm import DRMDatabase, MissingReference, Reference
 from .materials import MaterialRegistry, ShaderRegistry
-from .meshes import load_rendermesh_section, read_collisionmesh
+from .meshes import load_rendermesh_section, read_collisionmesh, uses_slot_templates
 from .models import _register_drm_assets, import_model_from_db
 from .textures import TextureRegistry
 
@@ -139,6 +139,7 @@ def _build_intro_matrix(
     )
 
 
+@uses_slot_templates
 def import_level_from_db(
     context: bpy.types.Context,
     db: DRMDatabase,
@@ -560,6 +561,7 @@ class MapImportResult:
         return sum(getattr(u, attr) for u in self.units)
 
 
+@uses_slot_templates
 def import_map_from_db(
     context: bpy.types.Context,
     db: DRMDatabase,
