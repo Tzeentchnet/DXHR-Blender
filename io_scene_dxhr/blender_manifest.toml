@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "io_scene_dxhr"
-version = "1.0.9"
+version = "1.0.10"
 name = "Deus Ex: Human Revolution Importer"
 tagline = "Import DXHR models, skeletons, animations, materials and levels"
 maintainer = "DXHR-Blender Contributors"
