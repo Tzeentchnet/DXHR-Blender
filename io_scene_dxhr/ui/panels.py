@@ -114,3 +114,4 @@ class DXHR_PT_main(bpy.types.Panel):
         grid.prop(props, "lvl_imf")
         grid.prop(props, "lvl_objects")
         grid.prop(props, "lvl_collision")
+        grid.prop(props, "lvl_trigger_planes")

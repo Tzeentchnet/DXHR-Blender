@@ -289,6 +289,11 @@ class DXHR_OT_import_level(bpy.types.Operator, ImportHelper):
     load_imf: BoolProperty(name="Load IMF Props", default=True)
     load_objects: BoolProperty(name="Load Interactive Objects", default=True)
     load_collision: BoolProperty(name="Load Collision Meshes", default=False)
+    load_trigger_planes: BoolProperty(
+        name="Load Trigger Planes",
+        description="Import gameplay trigger planes (invisible in game, shown as flat textured sheets)",
+        default=False,
+    )
     import_lods: BoolProperty(name="Import LODs", default=False)
 
     def invoke(self, context: bpy.types.Context, event: bpy.types.Event):
@@ -317,6 +322,7 @@ class DXHR_OT_import_level(bpy.types.Operator, ImportHelper):
             load_imf=self.load_imf,
             load_objects=self.load_objects,
             load_collision=self.load_collision,
+            load_trigger_planes=self.load_trigger_planes,
             import_lods=self.import_lods,
         )
         res = import_level_from_db(context, db, target, opts)
@@ -417,6 +423,7 @@ class DXHR_OT_browser_import(bpy.types.Operator):
                 load_imf=props.lvl_imf,
                 load_objects=props.lvl_objects,
                 load_collision=props.lvl_collision,
+                load_trigger_planes=props.lvl_trigger_planes,
                 import_lods=props.import_lods,
             )
             if self.mode == "MAP":
