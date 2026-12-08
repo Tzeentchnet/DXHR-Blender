@@ -271,6 +271,11 @@ class DXHRSceneProperties(bpy.types.PropertyGroup):
     lvl_imf: BoolProperty(name="IMF Props", default=True)
     lvl_objects: BoolProperty(name="Interactive Objects", default=True)
     lvl_collision: BoolProperty(name="Collision Meshes", default=False)
+    lvl_trigger_planes: BoolProperty(
+        name="Trigger Planes",
+        description="Import gameplay trigger planes (invisible in game, shown as flat textured sheets)",
+        default=False,
+    )
     anim_max_count: IntProperty(name="Max Animations", default=10, min=1, max=500)
 
 

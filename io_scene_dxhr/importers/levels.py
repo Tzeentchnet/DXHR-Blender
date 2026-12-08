@@ -34,6 +34,7 @@ class LevelImportOptions:
     load_imf: bool = True
     load_objects: bool = True
     load_collision: bool = False
+    load_trigger_planes: bool = False
     import_lods: bool = False
     load_helpers: bool = False
 
@@ -472,6 +473,8 @@ def import_level_from_db(
                     if not obj_name:
                         continue
                     if not opts.load_helpers and _is_helper_object(obj_name):
+                        continue
+                    if not opts.load_trigger_planes and obj_name.lower() == "triggerplane":
                         continue
                     drm_path = f"pc-w\\{obj_name}.drm"
                     meshes = get_meshes_for_path(drm_path)
