@@ -97,7 +97,7 @@ From `MaterialBlobSub` in `MaterialData.h`, `psTextureRef` entries are ordered i
 ### 3.3 Vertex Shader UV & Attribute Conventions
 
 - **UV2 Swapping**: DXHR vertex shaders routinely pack UV1 into `o_tc0.xy` and **swapped UV2 (`V, U`)** into `o_tc0.zw` (`mul o2.zw, v4.yyyx, cb3[1].yyyy`). `detect_vs_uv2_info(vs_prog)` checks the actual `TEXCOORD0` output write mask and swizzle in the vertex shader (`src.swizzle[2] == 1 and src.swizzle[3] == 0`), and `_extract_vs_uv_scales` applies any `vsBufferData` UV scale (`cb3[row]`).
-- **Missing `TexCoord2` Fallback**: When a shader reads `.wz` / UV2 (`uses_uv2 == True`) on a mesh that omits `TexCoord2` in its `VertexDeclaration`, `meshes.py` duplicates `TexCoord1` as `TexCoord2`.
+- **Missing `TexCoord2` Fallback**: When a shader reads `.wz` / UV2 (`uses_uv2 == True`) on a mesh that omits `TexCoord2` in its `VertexDeclaration`, `meshes.py` adds a `TexCoord2` layer filled with a constant D3D `(0, 0)` (Blender `(0, 1)` after the V flip). The game feeds a constant to `TEXCOORD1` when the stream is absent; duplicating `TexCoord1` instead would tile UV2-mapped overlays across the mesh (e.g. the 32x32 hatch placeholder in `chr_skin`'s decal slot on hands).
 
 ### 3.4 Provenance Tracking, Normals, Specular, & Lighting Extraction
 
