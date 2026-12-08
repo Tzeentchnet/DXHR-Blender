@@ -173,10 +173,16 @@ def _build_blender_mesh(
             uv_layer.data.foreach_set("uv", loop_uvs)
             built_uv_arrays[layer_name] = loop_uvs
 
+        # The vertex shader reads TEXCOORD1 but this mesh has no such stream: the game
+        # feeds a constant there, not UV1. Copying UV1 tiles UV2-mapped overlays across
+        # the mesh (e.g. the 32x32 hatch placeholder in chr_skin's decal slot on hands).
+        # Use a constant D3D (0, 0), i.e. Blender (0, 1) after the V flip.
         if "TexCoord2" not in built_uv_arrays and "TexCoord1" in built_uv_arrays and materials:
             if any(m is not None and m.get("dxhr_uses_uv2") for m in materials):
                 uv2_layer = mesh.uv_layers.new(name="TexCoord2")
-                uv2_layer.data.foreach_set("uv", built_uv_arrays["TexCoord1"])
+                const_uv = np.zeros((n_loops, 2), dtype=np.float32)
+                const_uv[:, 1] = 1.0
+                uv2_layer.data.foreach_set("uv", const_uv.ravel())
 
     # Set Vertex Color attributes (BGRA -> RGBA linear on CORNER domain)
     if color_layers:
