@@ -14,6 +14,7 @@ from .meshes import (
     _find_material_section,
     _resolve_section_material_ids,
     load_rendermesh_section,
+    uses_slot_templates,
 )
 from .skeleton import (
     SegmentDef,
@@ -768,6 +769,7 @@ def _import_object_models(
     return result
 
 
+@uses_slot_templates
 def import_model_from_db(
     context: bpy.types.Context,
     db: DRMDatabase,
@@ -1013,6 +1015,7 @@ def import_model_from_db(
     return result
 
 
+@uses_slot_templates
 def import_standalone_drm_file(
     context: bpy.types.Context,
     filepath: str,

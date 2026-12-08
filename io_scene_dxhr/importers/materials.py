@@ -406,11 +406,13 @@ class _ExprNodeCompiler:
         self.tex_registry = tex_registry
         self.basename = basename
 
-        self._scalar_cache: dict[tuple[int, str], tuple[bpy.types.NodeSocket | None, float]] = {}
+        # Keyed by the expression itself: Expr nodes hash and compare structurally, so equal
+        # subexpressions built separately by the shader analysis share one set of nodes.
+        self._scalar_cache: dict[tuple[Expr, str], tuple[bpy.types.NodeSocket | None, float]] = {}
         self._uv_sep_cache: dict[str, tuple[bpy.types.NodeSocket, bpy.types.NodeSocket]] = {}
         self._col_attr_node: bpy.types.ShaderNodeAttribute | None = None
         self._col_sep_node: bpy.types.ShaderNodeSeparateColor | None = None
-        self._tex_cache: dict[tuple[int, int, int, str], bpy.types.ShaderNodeTexImage] = {}
+        self._tex_cache: dict[tuple[int, Expr, Expr, str], bpy.types.ShaderNodeTexImage] = {}
         self._tex_sep_cache: dict[bpy.types.ShaderNodeTexImage, bpy.types.ShaderNodeSeparateColor] = {}
         self._ndotv_sock: bpy.types.NodeSocket | None = None
         self._nx_y = 0
@@ -431,7 +433,8 @@ class _ExprNodeCompiler:
     ) -> tuple[bpy.types.NodeSocket, float]:
         m = self.nodes.new("ShaderNodeMath")
         m.operation = op
-        m.use_clamp = use_clamp
+        if use_clamp:  # every RNA write re-runs the node tree update; False is the default
+            m.use_clamp = True
         m.location = (x, y)
         if a[0] is not None:
             self.links.new(a[0], m.inputs[0])
@@ -496,7 +499,7 @@ class _ExprNodeCompiler:
     def _get_tex_node(self, tex: Tex2D, colorspace: str) -> bpy.types.ShaderNodeTexImage | None:
         if tex.tex_id == 0:
             return None
-        key = (tex.tex_id, id(tex.u), id(tex.v), colorspace)
+        key = (tex.tex_id, tex.u, tex.v, colorspace)
         cached = self._tex_cache.get(key)
         if cached is not None:
             return cached
@@ -557,7 +560,7 @@ class _ExprNodeCompiler:
     def compile_scalar(
         self, e: Expr, default_cs: str = "Non-Color"
     ) -> tuple[bpy.types.NodeSocket | None, float]:
-        ckey = (id(e), default_cs)
+        ckey = (e, default_cs)
         cached = self._scalar_cache.get(ckey)
         if cached is not None:
             return cached
@@ -791,6 +794,18 @@ class MaterialRegistry:
         self.shader_registry = shader_registry
         self.materials: dict[int, bpy.types.Material] = {}
         self._variant_cache: dict[tuple[int, tuple[int, ...]], bpy.types.Material] = {}
+        # Registered but not yet built: s_id -> (sections, section, basename). Building a
+        # material is the most expensive part of an import and many registered MaterialBlobs
+        # are never used by a mesh, so they are built on first lookup.
+        self._pending: dict[int, tuple[object, Section, str]] = {}
+
+    def lookup(self, s_id: int) -> bpy.types.Material | None:
+        """Return the material for a registered MaterialBlob section, building it on first use."""
+        mat = self.materials.get(s_id)
+        if mat is None and s_id in self._pending:
+            secs, sec, base = self._pending[s_id]
+            mat = self.get_or_create(Reference(secs, sec, 0), base)
+        return mat
 
     def get_or_create(
         self,
@@ -809,18 +824,23 @@ class MaterialRegistry:
         if not norm_inst and s_id in self.materials:
             return self.materials[s_id]
 
+        pending = self._pending.pop(s_id, None) if not norm_inst else None
+        if pending is not None:
+            # Build it exactly as eager registration did: from the registering DRM, named after it.
+            mat_ref = Reference(pending[0], pending[1], 0)
+            basename = pending[2]
         mat = self._build_material(mat_ref, basename, norm_inst)
         self._variant_cache[vkey] = mat
         if not norm_inst:
             self.materials[s_id] = mat
         return mat
 
-    def register_section(
-        self, sections, sec: Section, basename: str = "dxhr_mat"
-    ) -> bpy.types.Material | None:
+    def register_section(self, sections, sec: Section, basename: str = "dxhr_mat") -> None:
+        """Register a MaterialBlob section; it is built by the first lookup that needs it."""
         if sec.typeid != 10 or (sec.language >> 30) == 1:
-            return None
-        return self.get_or_create(Reference(sections, sec, 0), basename)
+            return
+        if sec.s_id not in self.materials and sec.s_id not in self._pending:
+            self._pending[sec.s_id] = (sections, sec, basename)
 
     def _build_tex_bindings(
         self,
