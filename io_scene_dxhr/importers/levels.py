@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import struct
+import traceback
 from dataclasses import dataclass, field
+from typing import Callable
 
 import bpy
 import mathutils
@@ -52,6 +55,24 @@ class LevelImportResult:
     imf_objects: int = 0
     interactive_objects: int = 0
     collision_objects: int = 0
+
+
+@dataclass
+class LevelImportCache:
+    """Registries and mesh cache shared across unit imports, so a full map builds each asset once."""
+
+    tex_reg: TextureRegistry = field(default_factory=TextureRegistry)
+    shader_reg: ShaderRegistry = field(default_factory=ShaderRegistry)
+    mat_reg: MaterialRegistry | None = None
+    synced_sh_drms: set[str] = field(default_factory=set)
+    # Keyed by lowercase DRM path or ("ref", drm_id, s_id, section index) -> list[bpy.types.Mesh]
+    mesh_cache: dict[object, list[bpy.types.Mesh]] = field(default_factory=dict)
+    loaded_streamgroups: set[str] = field(default_factory=set)
+    skipped_meshes: int = 0
+
+    def __post_init__(self) -> None:
+        if self.mat_reg is None:
+            self.mat_reg = MaterialRegistry(self.tex_reg, self.shader_reg)
 
 
 def _get_or_create_collection(
@@ -122,19 +143,29 @@ def import_level_from_db(
     db: DRMDatabase,
     unit_drm_path: str,
     options: LevelImportOptions | None = None,
+    *,
+    cache: LevelImportCache | None = None,
+    parent_collection: bpy.types.Collection | None = None,
 ) -> LevelImportResult:
-    """Import a DXHR unit/level DRM (and optionally its streamgroups, IMFs, objects, collision)."""
+    """Import a DXHR unit/level DRM (and optionally its streamgroups, IMFs, objects, collision).
+
+    Pass a shared `cache` to reuse textures, materials and meshes across several units.
+    A mesh that fails to build is skipped (counted in `cache.skipped_meshes`).
+    """
     opts = options or LevelImportOptions()
+    cache = cache or LevelImportCache()
     sections, unit_idx, extra = db.load(unit_drm_path, load_dependencies=True)
     if sections is None:
         raise FileNotFoundError(f"Could not load level DRM: {unit_drm_path}")
 
     unit_name = os.path.splitext(os.path.basename(unit_drm_path.replace("\\", "/")))[0]
-    root_coll = _get_or_create_collection(f"DXHR_{unit_name}", context.scene.collection)
+    root_coll = _get_or_create_collection(
+        f"DXHR_{unit_name}", parent_collection or context.scene.collection
+    )
 
-    tex_reg = TextureRegistry()
-    shader_reg = ShaderRegistry()
-    synced_sh_drms: set[str] = set()
+    tex_reg = cache.tex_reg
+    shader_reg = cache.shader_reg
+    synced_sh_drms = cache.synced_sh_drms
 
     def _sync_shaderlibs() -> None:
         for drm_id, (d_secs, _, _) in list(db.drm_cache.items()):
@@ -146,15 +177,22 @@ def import_level_from_db(
                     shader_reg.register_section(s, db.shaderlib_names.get(s.s_id, drm_id))
 
     _sync_shaderlibs()
-    mat_reg = MaterialRegistry(tex_reg, shader_reg)
+    mat_reg = cache.mat_reg
     _register_drm_assets(
         sections, unit_name, tex_reg, mat_reg, shader_reg, db.shaderlib_names
     )
 
     result = LevelImportResult(unit_name=unit_name)
 
-    # Mesh cache keyed by DRM path or ("sec", s_id) -> list[bpy.types.Mesh]
-    mesh_cache: dict[object, list[bpy.types.Mesh]] = {}
+    mesh_cache = cache.mesh_cache
+
+    def safe_build(label: str, build: Callable[[], list]) -> list:
+        try:
+            return build()
+        except Exception:
+            cache.skipped_meshes += 1
+            print(f"DXHR: skipped {label} in {unit_name}:\n{traceback.format_exc()}")
+            return []
 
     def get_meshes_for_path(drm_path: str) -> list[bpy.types.Mesh]:
         key = drm_path.lower()
@@ -180,22 +218,25 @@ def import_level_from_db(
             return []
 
     def get_meshes_for_ref(ref: Reference) -> list[bpy.types.Mesh]:
-        key = ("ref", ref.section.s_id, ref.section.index)
+        key = ("ref", getattr(ref.sections, "drm_id", None), ref.section.s_id, ref.section.index)
         if key in mesh_cache:
             return mesh_cache[key]
         _sync_shaderlibs()
         _register_drm_assets(
             ref.sections, unit_name, tex_reg, mat_reg, shader_reg, db.shaderlib_names
         )
-        built = load_rendermesh_section(
-            context,
-            ref.sections,
-            ref.section,
-            f"{unit_name}_s{ref.section.s_id:04x}",
-            mat_reg,
-            instantiate=False,
-            scale=opts.scale,
-            import_lods=opts.import_lods,
+        built = safe_build(
+            f"mesh section {ref.section.s_id:04x}",
+            lambda: load_rendermesh_section(
+                context,
+                ref.sections,
+                ref.section,
+                f"{unit_name}_s{ref.section.s_id:04x}",
+                mat_reg,
+                instantiate=False,
+                scale=opts.scale,
+                import_lods=opts.import_lods,
+            ),
         )
         meshes = [m for m, _o in built]
         mesh_cache[key] = meshes
@@ -220,6 +261,9 @@ def import_level_from_db(
 
     def load_streamgroup(sg_name: str, sg_path: str, sg_parent_coll: bpy.types.Collection) -> None:
         full_path = f"pc-w\\streamgroups\\{sg_path}.drm"
+        if full_path in cache.loaded_streamgroups:
+            return
+        cache.loaded_streamgroups.add(full_path)
         sg_sections, _sg_root, _sg_extra = db.load(full_path, load_dependencies=True)
         if sg_sections is None:
             return
@@ -235,16 +279,19 @@ def import_level_from_db(
         )
         for i, sec in enumerate(sg_sections):
             if sec.typeid == 12:
-                built = load_rendermesh_section(
-                    context,
-                    sg_sections,
-                    sec,
-                    f"{sg_name}_{i}",
-                    mat_reg,
-                    instantiate=True,
-                    collection=sg_coll,
-                    scale=opts.scale,
-                    import_lods=opts.import_lods,
+                built = safe_build(
+                    f"streamgroup {sg_name} mesh {i}",
+                    lambda: load_rendermesh_section(
+                        context,
+                        sg_sections,
+                        sec,
+                        f"{sg_name}_{i}",
+                        mat_reg,
+                        instantiate=True,
+                        collection=sg_coll,
+                        scale=opts.scale,
+                        import_lods=opts.import_lods,
+                    ),
                 )
                 result.streamgroup_objects += len(built)
 
@@ -253,16 +300,19 @@ def import_level_from_db(
         sg_coll = _get_or_create_collection(f"{unit_name}_Streamgroups", root_coll)
         for i, sec in enumerate(sections):
             if sec.typeid == 12:
-                built = load_rendermesh_section(
-                    context,
-                    sections,
-                    sec,
-                    f"{unit_name}_{i}",
-                    mat_reg,
-                    instantiate=True,
-                    collection=sg_coll,
-                    scale=opts.scale,
-                    import_lods=opts.import_lods,
+                built = safe_build(
+                    f"mesh {i}",
+                    lambda: load_rendermesh_section(
+                        context,
+                        sections,
+                        sec,
+                        f"{unit_name}_{i}",
+                        mat_reg,
+                        instantiate=True,
+                        collection=sg_coll,
+                        scale=opts.scale,
+                        import_lods=opts.import_lods,
+                    ),
                 )
                 result.streamgroup_objects += len(built)
         return result
@@ -290,15 +340,20 @@ def import_level_from_db(
                 pad = (-len(idx_bytes)) % 12
                 if pad:
                     idx_bytes = idx_bytes + b"\x00" * pad
-                mesh, obj = read_collisionmesh(
-                    context,
-                    f"{unit_name}_cd{i}",
-                    vtx.section.payload,
-                    idx_bytes,
-                    instantiate=True,
-                    collection=cd_coll,
-                    scale=opts.scale,
-                )
+                try:
+                    _mesh, obj = read_collisionmesh(
+                        context,
+                        f"{unit_name}_cd{i}",
+                        vtx.section.payload,
+                        idx_bytes,
+                        instantiate=True,
+                        collection=cd_coll,
+                        scale=opts.scale,
+                    )
+                except Exception:
+                    cache.skipped_meshes += 1
+                    print(f"DXHR: skipped collision mesh {i} in {unit_name}:\n{traceback.format_exc()}")
+                    continue
                 if obj is not None:
                     obj.matrix_world = _cdc_matrix_to_blender(mat16, opts.scale)
                     result.collision_objects += 1
@@ -427,5 +482,115 @@ def import_level_from_db(
                         meshes, f"{obj_name}_{i}", world_mat, obj_coll
                     )
 
+    context.view_layer.update()
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Full map import: a map's units are listed in <map>__masterunit.drm and all
+# share one world space, so they line up when imported side by side.
+# ---------------------------------------------------------------------------
+
+_NAME_RE = re.compile(rb"([a-z0-9][a-z0-9_]{2,63})\x00")
+
+
+def _unit_stem(drm_path: str) -> str:
+    return os.path.splitext(os.path.basename(drm_path.replace("\\", "/")))[0].lower()
+
+
+def _root_strings(db: DRMDatabase, drm_path: str) -> list[str]:
+    sections, root_idx, _extra = db.load(drm_path)
+    if sections is None or root_idx is None or not (0 <= root_idx < len(sections)):
+        return []
+    payload = sections[root_idx].payload
+    return [m.group(1).decode("ascii") for m in _NAME_RE.finditer(payload)]
+
+
+def _unit_exists(db: DRMDatabase, name: str) -> bool:
+    exists = getattr(db.fs, "exists", None)
+    path = f"pc-w\\{name}.drm"
+    if exists is not None:
+        return bool(exists(path))
+    return db.load_raw(path) is not None
+
+
+def find_masterunit(db: DRMDatabase, unit_drm_path: str) -> str | None:
+    """Return the BIGFILE path of the masterunit DRM for any unit of a map (or the masterunit itself)."""
+    stem = _unit_stem(unit_drm_path)
+    if stem.endswith("_masterunit"):
+        return f"pc-w\\{stem}.drm"
+    # Units name their masterunit in the root section ("det_city__masterunit", "dlc_masterunit").
+    for name in _root_strings(db, unit_drm_path):
+        if name.endswith("_masterunit") and _unit_exists(db, name):
+            return f"pc-w\\{name}.drm"
+    # Background units don't; fall back to the longest name prefix that has one.
+    parts = stem.split("_")
+    for k in range(len(parts) - 1, 0, -1):
+        base = "_".join(parts[:k]).rstrip("_")
+        for name in (f"{base}__masterunit", f"{base}_masterunit"):
+            if base and _unit_exists(db, name):
+                return f"pc-w\\{name}.drm"
+    return None
+
+
+def list_map_units(db: DRMDatabase, masterunit_path: str) -> list[str]:
+    """Unit DRM paths listed in a masterunit's unit table, in table order."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for name in _root_strings(db, masterunit_path):
+        if name in seen or name.endswith("_masterunit"):
+            continue
+        seen.add(name)
+        if _unit_exists(db, name):
+            out.append(f"pc-w\\{name}.drm")
+    return out
+
+
+@dataclass
+class MapImportResult:
+    map_name: str
+    units: list[LevelImportResult] = field(default_factory=list)
+    failed_units: list[tuple[str, str]] = field(default_factory=list)
+    skipped_meshes: int = 0
+
+    def total(self, attr: str) -> int:
+        return sum(getattr(u, attr) for u in self.units)
+
+
+def import_map_from_db(
+    context: bpy.types.Context,
+    db: DRMDatabase,
+    drm_path: str,
+    options: LevelImportOptions | None = None,
+    progress: Callable[[int, int, str], None] | None = None,
+) -> MapImportResult:
+    """Import every unit of the map that `drm_path` (any unit, or the masterunit) belongs to."""
+    master = find_masterunit(db, drm_path)
+    if master is None:
+        raise FileNotFoundError(f"No masterunit found for {drm_path}")
+    units = list_map_units(db, master)
+    if not units:
+        raise FileNotFoundError(f"Masterunit {master} lists no units")
+
+    map_name = _unit_stem(master).removesuffix("masterunit").rstrip("_")
+    map_coll = _get_or_create_collection(f"DXHR_Map_{map_name}", context.scene.collection)
+    cache = LevelImportCache()
+    result = MapImportResult(map_name=map_name)
+
+    for i, unit_path in enumerate(units):
+        if progress is not None:
+            progress(i, len(units), unit_path)
+        try:
+            res = import_level_from_db(
+                context, db, unit_path, options, cache=cache, parent_collection=map_coll
+            )
+            result.units.append(res)
+        except Exception as exc:
+            print(f"DXHR: unit {unit_path} failed:\n{traceback.format_exc()}")
+            result.failed_units.append((unit_path, str(exc)))
+    if progress is not None:
+        progress(len(units), len(units), "")
+
+    result.skipped_meshes = cache.skipped_meshes
     context.view_layer.update()
     return result
