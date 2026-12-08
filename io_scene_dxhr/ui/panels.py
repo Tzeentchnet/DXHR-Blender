@@ -88,6 +88,8 @@ class DXHR_PT_main(bpy.types.Panel):
         op_m.mode = "MODEL"
         op_l = col.operator("dxhr.browser_import", text="Import Level / Unit", icon="WORLD")
         op_l.mode = "LEVEL"
+        op_f = col.operator("dxhr.browser_import", text="Import Full Map", icon="WORLD_DATA")
+        op_f.mode = "MAP"
         op_a = col.operator("dxhr.browser_import", text="Import Animations to Armature", icon="ARMATURE_DATA")
         op_a.mode = "ANIM"
 

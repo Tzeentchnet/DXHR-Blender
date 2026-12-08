@@ -453,6 +453,10 @@ def read_rendermodel(
     o_indices = _U32(data, 0x60)[0]
     n_batches = _U16(data, 0x66)[0]
 
+    # Some level IMF blobs are truncated headers whose tables point past the payload.
+    if o_indices + n_indices * 2 > len(data) or o_batches + n_batches * 0x60 > len(data):
+        return []
+
     indices_np = np.frombuffer(data, dtype="<u2", count=n_indices, offset=o_indices)
 
     results: list[tuple[bpy.types.Mesh, bpy.types.Object | None]] = []

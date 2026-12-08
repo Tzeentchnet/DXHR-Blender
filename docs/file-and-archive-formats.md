@@ -298,6 +298,14 @@ The unit DRM's `root_section` points to the level root:
   - Interactive `Intro` object instances (`u32 +0x14` count, `+0x18` ref, `0x70`-byte stride with `uint16 object_id` at `+0x30` resolved via `pc-w\objectlist.txt`, rotation/pos/scale transforms).
   - **Non-Visual Engine Helpers**: Object names starting with `deferred_`, `deferredvol`, or matching `triggervolume` / `mapdisplayvolume` represent shader lighting/post-process/gameplay volumes rather than render geometry.
 
+### 10.1 Maps & Masterunits
+
+Each map (hub or mission) is split into several unit DRMs, all in **one shared world space**: placing every unit at its own cell and IMF transforms lines them up with no per-unit offset.
+
+- `pc-w\<map>__masterunit.drm` (or `<map>_masterunit.drm` for `det_fema` and `dlc`) lists the map's units. Its root section holds an inline table of `0x100`-byte entries, each starting with a null-terminated unit name (`det_city_sarif`, …). The table's start offset differs per map (`0x80` for `det_city`, `0x70` for `sha_tym`), so the importer reads every name-like string in the root and keeps the ones that exist as `pc-w\<name>.drm`.
+- A unit's root section names its masterunit, its background unit and its neighbours. Background units (`*_background`) don't name a masterunit; their map is found by name prefix.
+- Some listed units look like alternate story states of one area (`det_adam_apt_a/b/c`) and may overlap when imported together.
+
 ---
 
 ## 11. Pure-Python Extraction Recipes (No Blender)

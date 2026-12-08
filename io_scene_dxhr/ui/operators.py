@@ -9,7 +9,7 @@ from bpy_extras.io_utils import ImportHelper
 
 from ..core.drm import load_bundled_drm_index, load_bundled_filelist
 from ..importers.animations import import_animations_from_db, import_animations_from_file
-from ..importers.levels import LevelImportOptions, import_level_from_db
+from ..importers.levels import LevelImportOptions, import_level_from_db, import_map_from_db
 from ..importers.models import MODEL_PERMUTATION_ITEMS, import_model_from_db, import_standalone_drm_file
 from .preferences import (
     DEFAULT_IMPORT_SCALE,
@@ -409,7 +409,7 @@ class DXHR_OT_browser_import(bpy.types.Operator):
                 split_by_bone=props.split_by_bone,
             )
             self.report({"INFO"}, f"Imported {len(res.meshes)} mesh(es) from {drm_path}")
-        elif self.mode == "LEVEL":
+        elif self.mode in {"LEVEL", "MAP"}:
             opts = LevelImportOptions(
                 scale=props.import_scale,
                 load_cells=props.lvl_cells,
@@ -419,6 +419,8 @@ class DXHR_OT_browser_import(bpy.types.Operator):
                 load_collision=props.lvl_collision,
                 import_lods=props.import_lods,
             )
+            if self.mode == "MAP":
+                return self._import_map(context, db, drm_path, opts)
             res = import_level_from_db(context, db, drm_path, opts)
             self.report(
                 {"INFO"},
@@ -441,4 +443,35 @@ class DXHR_OT_browser_import(bpy.types.Operator):
             else:
                 self.report({"INFO"}, f"Imported {len(acts)} animation(s) onto {arm.name}")
 
+        return {"FINISHED"}
+
+    def _import_map(self, context, db, drm_path, opts):
+        wm = context.window_manager
+
+        def progress(done: int, total: int, unit_path: str) -> None:
+            if done == 0:
+                wm.progress_begin(0, total)
+            wm.progress_update(done)
+            if unit_path:
+                print(f"DXHR: importing unit {done + 1}/{total}: {unit_path}")
+
+        try:
+            res = import_map_from_db(context, db, drm_path, opts, progress=progress)
+        except FileNotFoundError as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        finally:
+            wm.progress_end()
+
+        msg = (
+            f"Map {res.map_name}: {len(res.units)} units, {res.total('cell_objects')} cells, "
+            f"{res.total('imf_objects')} IMF, {res.total('interactive_objects')} objects"
+        )
+        if res.skipped_meshes:
+            msg += f"; skipped {res.skipped_meshes} unreadable mesh(es)"
+        if res.failed_units:
+            names = ", ".join(os.path.basename(p.replace("\\", "/")) for p, _e in res.failed_units)
+            self.report({"WARNING"}, f"{msg}; failed units: {names} (see console)")
+        else:
+            self.report({"INFO"}, msg)
         return {"FINISHED"}
