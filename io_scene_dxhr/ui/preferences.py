@@ -257,6 +257,15 @@ class DXHRSceneProperties(bpy.types.PropertyGroup):
         items=MODEL_PERMUTATION_ITEMS,
         default="COLLECTIONS",
     )
+    split_by_bone: BoolProperty(
+        name="Separate Parts",
+        description=(
+            "Split each mesh into one object per bone. Rigid parts (e.g. turret base, head, "
+            "barrels) are parented to their bone with the origin at the pivot and become the bone's "
+            "custom shape, so clicking a part in Pose Mode selects its bone"
+        ),
+        default=False,
+    )
     lvl_cells: BoolProperty(name="Cells", default=True)
     lvl_streamgroups: BoolProperty(name="Streamgroups", default=True)
     lvl_imf: BoolProperty(name="IMF Props", default=True)
