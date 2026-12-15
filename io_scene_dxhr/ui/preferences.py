@@ -184,6 +184,14 @@ class DXHRFileEntry(bpy.types.PropertyGroup):
     flags: StringProperty(name="Content Flags")
 
 
+class DXHRAnimClip(bpy.types.PropertyGroup):
+    # name (from PropertyGroup) holds the label shown and searched in the clip list.
+    section_id: IntProperty(name="Section ID")
+    key_count: IntProperty(name="Keys")
+    source: StringProperty(name="Animation DRM")
+    selected: BoolProperty(name="Import", description="Import this clip", default=False)
+
+
 def _on_browser_filter_update(self, context: bpy.types.Context) -> None:
     """Re-run the list filter when category / toggles change, once the list has been shown."""
     if not self.filelist_loaded:
@@ -276,7 +284,18 @@ class DXHRSceneProperties(bpy.types.PropertyGroup):
         description="Import gameplay trigger planes (invisible in game, shown as flat textured sheets)",
         default=False,
     )
-    anim_max_count: IntProperty(name="Max Animations", default=10, min=1, max=500)
+    anim_max_count: IntProperty(
+        name="Max Animations",
+        description="Clips to import when none are ticked in the clip list (lowest section IDs first)",
+        default=10,
+        min=1,
+        max=1000,
+    )
+    anim_clips: CollectionProperty(type=DXHRAnimClip)
+    anim_clips_index: IntProperty(name="Active Clip", default=0)
+    anim_clips_drm: StringProperty(
+        name="Listed DRM", description="Browser DRM the clip list was built from", default=""
+    )
 
 
 _DB_CACHE: dict[str, DRMDatabase] = {}

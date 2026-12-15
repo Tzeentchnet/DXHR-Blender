@@ -7,15 +7,18 @@ from bpy.props import PointerProperty
 
 from .importers.animations import register_action_range_sync, unregister_action_range_sync
 from .ui.operators import (
+    DXHR_OT_anim_clips_select,
     DXHR_OT_browser_import,
     DXHR_OT_detect_game_path,
     DXHR_OT_import_animation,
     DXHR_OT_import_level,
     DXHR_OT_import_model,
+    DXHR_OT_list_anim_clips,
     DXHR_OT_refresh_filelist,
 )
-from .ui.panels import DXHR_PT_main, DXHR_UL_filelist
+from .ui.panels import DXHR_PT_main, DXHR_UL_anim_clips, DXHR_UL_filelist
 from .ui.preferences import (
+    DXHRAnimClip,
     DXHRFileEntry,
     DXHRPreferences,
     DXHRSceneProperties,
@@ -25,7 +28,7 @@ from .ui.preferences import (
 bl_info = {
     "name": "Deus Ex: Human Revolution Importer",
     "author": "DXHR-Blender Contributors",
-    "version": (1, 0, 12),
+    "version": (1, 0, 13),
     "blender": (5, 2, 0),
     "location": "File > Import / View3D > Sidebar > DXHR",
     "description": "Import DXHR models, skeletons, animations, materials, textures, and levels",
@@ -35,6 +38,7 @@ bl_info = {
 _CLASSES = (
     DXHRPreferences,
     DXHRFileEntry,
+    DXHRAnimClip,
     DXHRSceneProperties,
     DXHR_OT_refresh_filelist,
     DXHR_OT_detect_game_path,
@@ -42,7 +46,10 @@ _CLASSES = (
     DXHR_OT_import_level,
     DXHR_OT_import_animation,
     DXHR_OT_browser_import,
+    DXHR_OT_list_anim_clips,
+    DXHR_OT_anim_clips_select,
     DXHR_UL_filelist,
+    DXHR_UL_anim_clips,
     DXHR_PT_main,
 )
 

@@ -36,6 +36,27 @@ class DXHR_UL_filelist(bpy.types.UIList):
             layout.label(text="", icon="FILE_3D")
 
 
+class DXHR_UL_anim_clips(bpy.types.UIList):
+    def draw_item(
+        self,
+        context,
+        layout,
+        data,
+        item,
+        icon,
+        active_data,
+        active_propname,
+        index,
+    ):
+        if self.layout_type in {"DEFAULT", "COMPACT"}:
+            row = layout.row(align=True)
+            row.prop(item, "selected", text="")
+            row.label(text=item.name, icon="ACTION" if item.key_count > 1 else "POSE_HLT")
+        elif self.layout_type == "GRID":
+            layout.alignment = "CENTER"
+            layout.label(text="", icon="ACTION")
+
+
 class DXHR_PT_main(bpy.types.Panel):
     bl_label = "Deus Ex: Human Revolution"
     bl_idname = "DXHR_PT_main"
@@ -104,7 +125,39 @@ class DXHR_PT_main(bpy.types.Panel):
         row_l.prop(props, "import_linked_meshes")
         row_l.prop(props, "split_by_bone")
         sbox.prop(props, "model_permutations")
-        sbox.prop(props, "anim_max_count")
+
+        abox = layout.box()
+        abox.label(text="Animation Clips", icon="ACTION")
+        abox.operator("dxhr.list_anim_clips", text="List Clips of Selected DRM", icon="FILE_REFRESH")
+        cur = (
+            props.filelist_entries[props.filelist_index].path
+            if 0 <= props.filelist_index < len(props.filelist_entries)
+            else ""
+        )
+        n_sel = 0
+        if props.anim_clips:
+            abox.template_list(
+                "DXHR_UL_anim_clips",
+                "",
+                props,
+                "anim_clips",
+                props,
+                "anim_clips_index",
+                rows=6,
+            )
+            row = abox.row(align=True)
+            for action, label in (("ALL", "All"), ("ANIMATED", "Animated"), ("NONE", "None")):
+                row.operator("dxhr.anim_clips_select", text=label).action = action
+            if cur != props.anim_clips_drm:
+                abox.label(text="List is for another DRM; list again", icon="ERROR")
+            else:
+                n_sel = sum(1 for c in props.anim_clips if c.selected)
+                if n_sel:
+                    abox.label(text=f"Importing the {n_sel} ticked of {len(props.anim_clips)}", icon="INFO")
+                else:
+                    abox.label(text="None ticked; importing by Max Animations", icon="INFO")
+        if not n_sel:
+            abox.prop(props, "anim_max_count")
 
         lbox = layout.box()
         lbox.label(text="Level Options", icon="OUTLINER_COLLECTION")

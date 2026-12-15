@@ -8,7 +8,11 @@ from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, St
 from bpy_extras.io_utils import ImportHelper
 
 from ..core.drm import load_bundled_drm_index, load_bundled_filelist
-from ..importers.animations import import_animations_from_db, import_animations_from_file
+from ..importers.animations import (
+    import_animations_from_db,
+    import_animations_from_file,
+    list_animation_clips,
+)
 from ..importers.levels import LevelImportOptions, import_level_from_db, import_map_from_db
 from ..importers.models import MODEL_PERMUTATION_ITEMS, import_model_from_db, import_standalone_drm_file
 from .preferences import (
@@ -346,7 +350,7 @@ class DXHR_OT_import_animation(bpy.types.Operator, ImportHelper):
         description="Animation DRM inside BIGFILE (e.g. pc-w\\animation\\animlibs\\human.drm)",
         default="",
     )
-    max_anims: IntProperty(name="Max Animations", default=10, min=1, max=500)
+    max_anims: IntProperty(name="Max Animations", default=10, min=1, max=1000)
     fps: FloatProperty(name="FPS", default=30.0, min=1.0, max=240.0)
 
     def execute(self, context: bpy.types.Context):
@@ -438,8 +442,17 @@ class DXHR_OT_browser_import(bpy.types.Operator):
             if arm is None or arm.type != "ARMATURE":
                 self.report({"ERROR"}, "Select a target DXHR Armature object first")
                 return {"CANCELLED"}
+            ticked = (
+                {c.section_id for c in props.anim_clips if c.selected}
+                if props.anim_clips_drm == drm_path
+                else set()
+            )
             acts = import_animations_from_db(
-                db, drm_path, arm, max_anims=props.anim_max_count
+                db,
+                drm_path,
+                arm,
+                section_ids=ticked or None,
+                max_anims=len(ticked) if ticked else props.anim_max_count,
             )
             if not acts:
                 self.report(
@@ -481,4 +494,77 @@ class DXHR_OT_browser_import(bpy.types.Operator):
             self.report({"WARNING"}, f"{msg}; failed units: {names} (see console)")
         else:
             self.report({"INFO"}, msg)
+        return {"FINISHED"}
+
+
+class DXHR_OT_list_anim_clips(bpy.types.Operator):
+    bl_idname = "dxhr.list_anim_clips"
+    bl_label = "List Animation Clips"
+    bl_description = (
+        "List the animation clips of the selected DRM (and the animation DRMs it links to), "
+        "so you can tick the ones to import"
+    )
+    bl_options = {"REGISTER"}
+
+    def execute(self, context: bpy.types.Context):
+        props = context.scene.dxhr_props
+        if not (0 <= props.filelist_index < len(props.filelist_entries)):
+            self.report({"ERROR"}, "No DRM entry selected")
+            return {"CANCELLED"}
+        drm_path = props.filelist_entries[props.filelist_index].path
+        gpath = resolve_game_path(context)
+        if not gpath:
+            self.report({"ERROR"}, "Set DXHR Game Directory in addon preferences")
+            return {"CANCELLED"}
+        db = get_cached_db(gpath)
+        arm = context.active_object
+        if arm is not None and arm.type != "ARMATURE":
+            arm = None
+
+        try:
+            clips = list_animation_clips(db, drm_path, arm)
+        except FileNotFoundError as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+        props.anim_clips.clear()
+        for base, s_id, keys in clips:
+            item = props.anim_clips.add()
+            kind = f"{keys} keys" if keys > 1 else "pose"
+            item.name = f"{base}_0x{s_id:04x}  ({kind})"
+            item.section_id = s_id
+            item.key_count = keys
+            item.source = base
+        props.anim_clips_index = 0
+        props.anim_clips_drm = drm_path if clips else ""
+        if clips:
+            self.report({"INFO"}, f"Listed {len(clips)} clip(s); tick the ones to import")
+        else:
+            self.report({"WARNING"}, "No animation clips found for this DRM")
+        return {"FINISHED"}
+
+
+class DXHR_OT_anim_clips_select(bpy.types.Operator):
+    bl_idname = "dxhr.anim_clips_select"
+    bl_label = "Select Animation Clips"
+    bl_description = "Tick or untick the listed animation clips"
+    bl_options = {"REGISTER", "UNDO"}
+
+    action: EnumProperty(
+        items=[
+            ("ALL", "All", "Tick every clip"),
+            ("NONE", "None", "Untick every clip"),
+            ("ANIMATED", "Animated", "Tick only clips with more than one key (skip single-frame poses)"),
+        ],
+        default="ALL",
+    )
+
+    def execute(self, context: bpy.types.Context):
+        for clip in context.scene.dxhr_props.anim_clips:
+            if self.action == "ALL":
+                clip.selected = True
+            elif self.action == "NONE":
+                clip.selected = False
+            else:
+                clip.selected = clip.key_count > 1
         return {"FINISHED"}

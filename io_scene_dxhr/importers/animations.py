@@ -520,9 +520,11 @@ def _import_candidates(
 
     Multi-key clips are imported before single-frame poses, so bind poses do not
     use up max_anims, and the first multi-key clip becomes the active action.
+    Within each group clips go by section ID: the order sections are stored in a
+    DRM is arbitrary (Jensen's starts with his death clips).
     The scene frame range is set to the active action's range.
     """
-    ordered = sorted(candidates, key=lambda c: _section_key_count(c[2]) <= 1)
+    ordered = sorted(candidates, key=lambda c: (_section_key_count(c[2]) <= 1, c[2].s_id))
     actions: list[bpy.types.Action] = []
     assigned: bpy.types.Action | None = None
     seen: set[int] = set()
@@ -627,8 +629,21 @@ def import_animations_from_db(
     fps: float = 30.0,
 ) -> list[bpy.types.Action]:
     """Import AnimFragment sections from a DRM (or its linked animlibs) onto an Armature."""
+    candidates = _collect_db_candidates(db, drm_path, armature_obj)
+    if section_ids is not None:
+        candidates = [c for c in candidates if c[2].s_id in section_ids]
+    return _import_candidates(armature_obj, candidates, max_anims=max_anims, fps=fps)
+
+
+def _collect_db_candidates(
+    db: DRMDatabase, drm_path: str, armature_obj: bpy.types.Object | None
+) -> list[tuple[str, Any, Section]]:
+    """Return (drm_base, sections, section) for every AnimFragment reachable from drm_path.
+
+    Falls back to the armature's source DRM when drm_path leads to no animations.
+    """
     anim_sources = _find_animation_drms(db, drm_path, raise_if_missing_root=True)
-    if not anim_sources:
+    if not anim_sources and armature_obj is not None:
         src_drm = str(armature_obj.get("dxhr_source_drm", "")).strip()
         if src_drm and _normalize_dep_drm(src_drm) != _normalize_dep_drm(drm_path):
             anim_sources = _find_animation_drms(db, src_drm, raise_if_missing_root=False)
@@ -637,13 +652,27 @@ def import_animations_from_db(
     for src_path, src_sections in anim_sources:
         base = os.path.splitext(os.path.basename(src_path.replace("\\", "/")))[0]
         for sec in src_sections:
-            if sec.typeid != 2:
-                continue
-            if section_ids is not None and sec.s_id not in section_ids:
-                continue
-            candidates.append((base, src_sections, sec))
+            if sec.typeid == 2:
+                candidates.append((base, src_sections, sec))
+    return candidates
 
-    return _import_candidates(armature_obj, candidates, max_anims=max_anims, fps=fps)
+
+def list_animation_clips(
+    db: DRMDatabase, drm_path: str, armature_obj: bpy.types.Object | None = None
+) -> list[tuple[str, int, int]]:
+    """Return [(drm_base, section_id, key_count)] for the clips import would consider, by ID.
+
+    A section ID found in several animation DRMs is listed once, from the first.
+    """
+    seen: set[int] = set()
+    out: list[tuple[str, int, int]] = []
+    for base, _sections, sec in _collect_db_candidates(db, drm_path, armature_obj):
+        if sec.s_id in seen:
+            continue
+        seen.add(sec.s_id)
+        out.append((base, sec.s_id, _section_key_count(sec)))
+    out.sort(key=lambda c: c[1])
+    return out
 
 
 def import_animations_from_file(
