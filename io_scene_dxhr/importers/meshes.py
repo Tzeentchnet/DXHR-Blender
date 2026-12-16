@@ -12,6 +12,7 @@ from mathutils import Matrix
 
 from ..core.drm import MissingReference, Reference, Section
 from .materials import MaterialRegistry
+from .skeleton import bone_names_by_index
 
 # Bit-reversed CRC32 attribute IDs from cdcRender/VertexDeclaration.cpp
 VERTEX_ATTRIBUTES = {
@@ -402,9 +403,13 @@ def _assign_skin(
     bone_indices: Sequence[int],
     infl_idx: np.ndarray,
     infl_w: np.ndarray,
+    names: dict[int, str],
 ) -> None:
-    """Create bone vertex groups from influence arrays and add an Armature modifier."""
-    vgroups = [mobj.vertex_groups.new(name=f"bone{bi}") for bi in bone_indices]
+    """Create bone vertex groups from influence arrays and add an Armature modifier.
+
+    `names` maps segment index to bone name (see skeleton.bone_names_by_index).
+    """
+    vgroups = [mobj.vertex_groups.new(name=names.get(bi, f"bone{bi}")) for bi in bone_indices]
     for c in range(infl_idx.shape[1]):
         w_col = infl_w[:, c]
         idx_col = infl_idx[:, c]
@@ -504,6 +509,7 @@ def read_rendermodel(
         return []
     base_materials: list[bpy.types.Material | None] = list(materials or [])
     use_slots = bool(slot_materials) and bool(replaceable_mat_indices)
+    bone_names = bone_names_by_index(armature_object) if armature_object is not None else {}
 
     n_indices = _U32(data, 0x0C)[0]
     o_prim_groups = _U32(data, 0x54)[0]
@@ -642,7 +648,8 @@ def read_rendermodel(
                 sub_tris = tris[sel]
                 used = np.unique(sub_tris)
                 pieces.append((
-                    f"{mesh_name}_bone{bone_indices[local_b]}",
+                    f"{mesh_name}_"
+                    + bone_names.get(bone_indices[local_b], f"bone{bone_indices[local_b]}"),
                     local_b,
                     used,
                     np.searchsorted(used, sub_tris).astype(np.int32),
@@ -676,14 +683,15 @@ def read_rendermodel(
                     p_idx, p_w = _sub(infl_idx), _sub(infl_w)
                     bone = None
                     if local_b is not None and not np.any((p_idx != local_b) & (p_w > 0.0)):
-                        bone = armature_object.data.bones.get(f"bone{bone_indices[local_b]}")
+                        bi = bone_indices[local_b]
+                        bone = armature_object.data.bones.get(bone_names.get(bi, f"bone{bi}"))
                     if bone is not None:
                         mesh.transform(Matrix.Translation(-bone.head_local))
                         mesh.update()
                         _parent_to_bone(mobj, armature_object, bone)
                         _use_part_as_bone_shape(armature_object, bone, mobj)
                     else:
-                        _assign_skin(mobj, armature_object, bone_indices, p_idx, p_w)
+                        _assign_skin(mobj, armature_object, bone_indices, p_idx, p_w, bone_names)
 
             results.append((mesh, mobj))
 

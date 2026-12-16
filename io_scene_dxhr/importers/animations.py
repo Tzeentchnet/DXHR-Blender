@@ -14,6 +14,7 @@ from mathutils import Matrix, Quaternion, Vector
 
 from ..core.bigfile import normalize_game_path
 from ..core.drm import DRMDatabase, Reference, Section, read_drm
+from ..core.names import anim_name, anim_path
 
 _U16 = struct.Struct("<H").unpack_from
 _I16 = struct.Struct("<h").unpack_from
@@ -398,7 +399,15 @@ def apply_animation_to_armature(
     action["dxhr_anim_id"] = anim.anim_id
     action["dxhr_section_id"] = anim.section_id
     action["dxhr_key_count"] = anim.key_count
+    source = anim_path(anim.section_id)
+    if source:
+        action["dxhr_source_path"] = source
     return action
+
+
+def clip_name(drm_base: str, section_id: int) -> str:
+    """Game name of a clip (from the bundled animlist), else ``<drm>_0x<id>``."""
+    return anim_name(section_id) or f"{drm_base}_0x{section_id:04x}"
 
 
 def list_animations_in_drm(sections) -> list[tuple[int, int, int, int]]:
@@ -542,7 +551,7 @@ def _import_candidates(
         act = apply_animation_to_armature(
             armature_obj,
             anim,
-            f"{base}_0x{sec.s_id:04x}",
+            clip_name(base, sec.s_id),
             fps=fps,
             assign_action=assigned is None,
         )

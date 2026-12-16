@@ -9,6 +9,7 @@ import bpy
 from mathutils import Vector
 
 from ..core.drm import Reference
+from ..core.names import bone_name
 
 _VEC3 = struct.Struct("<fff").unpack_from
 _U32 = struct.Struct("<I").unpack_from
@@ -92,6 +93,30 @@ def read_segments_from_mesh_header(mesh_header_ref: Reference) -> list[SegmentDe
     return segments
 
 
+def segment_bone_names(segments: list[SegmentDef]) -> list[str]:
+    """Bone names by segment index: the game joint name where the bone ID is
+    listed and unique in this skeleton, else ``bone<index>``."""
+    names: list[str] = []
+    used: set[str] = set()
+    for seg in segments:
+        name = bone_name(seg.bone_id) if seg.bone_id > 0 else None
+        if not name or name in used:
+            name = f"bone{seg.index}"
+        used.add(name)
+        names.append(name)
+    return names
+
+
+def bone_names_by_index(armature_obj: bpy.types.Object) -> dict[int, str]:
+    """Map segment index -> bone name for an armature made by build_armature."""
+    out: dict[int, str] = {}
+    for bone in armature_obj.data.bones:
+        idx = bone.get("dxhr_bone_index")
+        if idx is not None:
+            out[int(idx)] = bone.name
+    return out
+
+
 def build_armature(
     context: bpy.types.Context,
     name: str,
@@ -133,11 +158,12 @@ def build_armature(
     bpy.ops.object.mode_set(mode="EDIT")
 
     edit_bones = arm_data.edit_bones
+    bone_names = segment_bone_names(segments)
     ebones: list[bpy.types.EditBone] = []
     default_len = max(0.05 * scale * 100.0, 0.02) if scale < 0.1 else 0.25
 
     for seg in segments:
-        b = edit_bones.new(f"bone{seg.index}")
+        b = edit_bones.new(bone_names[seg.index])
         ebones.append(b)
         if seg.parent is not None and seg.parent < len(ebones):
             b.parent = ebones[seg.parent]
@@ -158,7 +184,7 @@ def build_armature(
 
     # Store metadata custom properties on Pose/Data bones for animation binding
     for seg in segments:
-        bone = arm_data.bones[f"bone{seg.index}"]
+        bone = arm_data.bones[bone_names[seg.index]]
         bone["dxhr_bone_index"] = seg.index
         bone["dxhr_bone_id"] = seg.bone_id
         bone["dxhr_pivot"] = (

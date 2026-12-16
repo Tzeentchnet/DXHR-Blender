@@ -9,6 +9,7 @@ import bpy
 import numpy as np
 
 from ..core.drm import Section
+from ..core.names import texture_name, texture_path
 
 _PCD9_STRUCT = struct.Struct("<LLLLHHHBBHB")
 
@@ -236,7 +237,10 @@ class TextureRegistry:
         )
 
         cs_tag = "col" if colorspace == "sRGB" else "raw"
-        img_name = f"{basename}_{s_id:04x}_{cs_tag}"
+        # Texture IDs are global in the Director's Cut, so a named image is
+        # shared by every import that uses that texture.
+        game_name = texture_name(s_id)
+        img_name = f"{game_name}_{cs_tag}" if game_name else f"{basename}_{s_id:04x}_{cs_tag}"
 
         img = bpy.data.images.get(img_name)
         if img is None:
@@ -259,6 +263,10 @@ class TextureRegistry:
             except TypeError:
                 pass
             img.alpha_mode = "STRAIGHT"
+            img["dxhr_tex_id"] = s_id
+            source = texture_path(s_id)
+            if source:
+                img["dxhr_source_path"] = source
 
         is_dxt5nm = tex_class == TEX_CLASS_NORMAL and tex_fmt in (_FMT_DXT5, _FMT_DXT4)
         entry = LoadedTexture(

@@ -8,6 +8,7 @@ from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, St
 from bpy_extras.io_utils import ImportHelper
 
 from ..core.drm import load_bundled_drm_index, load_bundled_filelist
+from ..core.names import anim_name
 from ..importers.animations import (
     import_animations_from_db,
     import_animations_from_file,
@@ -531,7 +532,11 @@ class DXHR_OT_list_anim_clips(bpy.types.Operator):
         for base, s_id, keys in clips:
             item = props.anim_clips.add()
             kind = f"{keys} keys" if keys > 1 else "pose"
-            item.name = f"{base}_0x{s_id:04x}  ({kind})"
+            game_name = anim_name(s_id)
+            if game_name:
+                item.name = f"{game_name}  (0x{s_id:04x}, {kind})"
+            else:
+                item.name = f"{base}_0x{s_id:04x}  ({kind})"
             item.section_id = s_id
             item.key_count = keys
             item.source = base
