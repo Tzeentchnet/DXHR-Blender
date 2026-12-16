@@ -28,7 +28,7 @@ from .ui.preferences import (
 bl_info = {
     "name": "Deus Ex: Human Revolution Importer",
     "author": "DXHR-Blender Contributors",
-    "version": (1, 0, 13),
+    "version": (1, 0, 14),
     "blender": (5, 2, 0),
     "location": "File > Import / View3D > Sidebar > DXHR",
     "description": "Import DXHR models, skeletons, animations, materials, textures, and levels",
