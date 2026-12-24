@@ -5,7 +5,7 @@ Usage examples:
     python docs/audit_shaders.py "C:\\path\\to\\DXHR" "pc-w\\det_adam_apt_a.drm"
     python docs/audit_shaders.py "C:\\path\\to\\DXHR" "pc-w\\det_adam_apt_a.drm" --mat 0x007e --mat 0x06fc
     python docs/audit_shaders.py "C:\\path\\to\\DXHR" "pc-w\\det_adam_apt_a.drm" --family wetroad_v3
-    python docs/audit_shaders.py "C:\\path\\to\\DXHR" "pc-w\\adam_jensen.drm" --no-traverse --dump-unmapped
+    python docs/audit_shaders.py "C:\\path\\to\\DXHR" "pc-w\\jensen_trenchcoat.drm" --no-traverse --dump-unmapped
 """
 
 from __future__ import annotations
@@ -168,9 +168,10 @@ def main(argv: list[str] | None = None) -> int:
 
     t0 = time.perf_counter()
     db = DRMDatabase(args.game_dir)
-    if args.no_traverse:
-        db.load(args.drm_path, load_dependencies=True)
-    else:
+    if db.load(args.drm_path, load_dependencies=True)[0] is None:
+        print(f"Could not load DRM: {args.drm_path}", file=sys.stderr)
+        return 1
+    if not args.no_traverse:
         _traverse_unit_dependencies(db, args.drm_path)
 
     # Index PCD9 texture headers and parsed ShaderLib DXBC programs

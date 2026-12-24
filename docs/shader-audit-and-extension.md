@@ -33,7 +33,7 @@ If a standalone `.drm` lacks `ShaderLib` dependencies, `MaterialRegistry` falls 
 
 ## 2. Running the Pure-Python Shader Audit
 
-`importers/textures.py` and `importers/materials.py` depend on `bpy`, whereas `core/bigfile.py`, `core/drm.py`, `core/dxbc.py`, and `importers/shader_analysis.py` are pure Python. Because importing `io_scene_dxhr` normally executes `io_scene_dxhr/__init__.py` (which imports Blender operators), [`docs/audit_shaders.py`](audit_shaders.py) uses a standard `types.ModuleType("io_scene_dxhr")` package shim so you can audit an entire level or prop in `< 1s` using any Python 3.11+ interpreter.
+`importers/textures.py` and `importers/materials.py` depend on `bpy`, whereas `core/bigfile.py`, `core/drm.py`, `core/dxbc.py`, and `importers/shader_analysis.py` are pure Python. Because importing `io_scene_dxhr` normally executes `io_scene_dxhr/__init__.py` (which imports Blender operators), [`docs/audit_shaders.py`](audit_shaders.py) uses a standard `types.ModuleType("io_scene_dxhr")` package shim so you can audit an entire level or prop in about a second using any Python 3.11+ interpreter.
 
 ### Common Commands
 
@@ -53,7 +53,7 @@ Filter by shader family or inspect only a standalone `.drm` without unit travers
 
 ```powershell
 python docs/audit_shaders.py "C:\path\to\DXHR" "pc-w\det_adam_apt_a.drm" --family wetroad_v3
-python docs/audit_shaders.py "C:\path\to\DXHR" "pc-w\adam_jensen.drm" --no-traverse --dump-unmapped
+python docs/audit_shaders.py "C:\path\to\DXHR" "pc-w\jensen_trenchcoat.drm" --no-traverse --dump-unmapped
 ```
 
 Find materials that analyzed to empty outputs (or check for unmapped SM4/SM5 opcodes):
@@ -65,6 +65,7 @@ python docs/audit_shaders.py "C:\path\to\DXHR" "pc-w\det_adam_apt_a.drm" --show-
 ### Interpreting Audit Metrics
 
 - **`DX11 ShaderLibs` / `DXBC Failures`**: Every `typeid == 9` section in `db.index` is unpacked from its `DXBCWrapper` (`0xBAADF00D`) and parsed with `parse_dxbc`. Both `extract` and `parse` should be `0`.
+- **`missing-ps`**: The material's pixel shader isn't in any DRM the audit loaded. This is usually a limit of the audit, not of the importer: DRMs reached only as a dependency of another object are loaded without their own `shaderlibs` DRMs. Audit such a DRM directly to check its materials.
 - **`geom analyzed` vs `non-geom`**: Non-geometry shaders (`shadowmesh`, `deferred_*`, `volspheremt`, `vollight`, `cc_*`, `depthblur_*`, `mediumblur_*`, `maxblur_*`, `fxaaconsole`, `3lcc_sat_vignette`, `postprocess`) either write G-buffer depth/stencil only or read `cb4` lighting volumes / full-screen render targets that evaluate to empty in forward material extraction.
 - **`Empty geometry outputs`**: Geometry materials whose `base_color`, `emission`, `reflection_weight`, and `alpha` are all `None` indicate a shader pattern the symbolic analyzer collapsed to zero (for example, an unrecognized global buffer/constant convention or missing opcode).
 
@@ -79,7 +80,7 @@ python docs/audit_shaders.py "C:\path\to\DXHR" "pc-w\det_adam_apt_a.drm" --show-
 | Buffer | Engine Role | Analyzer Seeding & Purpose |
 | :--- | :--- | :--- |
 | `cb1` | `DrawableBuffer` (per-instance) | `cb1[0] = (1,1,1,1)` instance tint; `cb1[2] = (1,1,1,1)` instance opacity |
-| `cb2` | `SceneBuffer` (frame/view) | `cb2[10] = (0,0,1,1)` (`_PROV_CAM`), `cb2[27..28] = 0` (cancel hemi ambient), `cb2[29] = 0` (disable distance fog), `cb2[33] = 0` (disable augmentation vision tint), `cb2[24] = 0` (time), `cb2[43] = 1`, `cb2[44] = (0,0,1,1)` |
+| `cb2` | `SceneBuffer` (frame/view) | `cb2[10] = (0,0,1,1)` (`_PROV_CAM`), `cb2[27..28] = 0` (cancel hemi ambient), `cb2[29] = 0` (disable distance fog), `cb2[33] = 0` (disable augmentation vision tint), `cb2[24] = 0` (time), `cb2[43] = 1`, `cb2[44] = (0,0,1,1)`, all other rows `1` |
 | `cb3` | `MaterialBuffer` (per-material) | Rows `0..ps_rows-1` from `MaterialBlobSub::psBufferData`; instance rows `ps_first_row..+ps_num_rows` defaulted to `(1,1,1,1)` |
 | `cb4` | `LightBuffer` (forward lights + AO) | Zeroed (`0,0,0,0`), so `if_nz cb4[62..68].x` forward point/spot loops and AO projectors are skipped cleanly |
 | `cb5` | Per-instance user color | `(1,1,1,1)` (needed by `fullbright_instance_colored`) |
@@ -131,12 +132,15 @@ If `--dump-unmapped` reports `op_<num>` instructions:
 
 ### Step 4: Extending Blender 5.2 Graph Compilation
 All Blender node building lives in [`io_scene_dxhr/importers/materials.py`](../io_scene_dxhr/importers/materials.py):
-- **New `Expr` ops**: Add the corresponding math/vector node case to `_ExprNodeCompiler.compile_scalar` (note: DXBC `exp` and `log` are **base-2** `2^x` and `log2(x)`, not base-$e$).
+- **How expressions become nodes**: `_build_shader` picks the shader setup for the blend mode and calls `_ExprNodeCompiler`. Its `compile_rgb` handles colors: `compile_vector` builds one vector node for all three channels where they share the same operation, and falls back to `compile_scalar` for each channel where they don't. Vector nodes matter for import speed, because Blender re-runs the tree update for each node it adds. `_layout_nodes` then places the nodes in columns by their distance from the output.
+- **New `Expr` ops**: Add the scalar case to `compile_scalar` (`_compile_unary` / `_compile_binary`), and a vector case to `_compile_vector_unary` / `_compile_vector_binary` if Blender has a matching vector node. An op without a vector case still works, with more nodes. DXBC `exp` and `log` are **base-2** `2^x` and `log2(x)`, not base-$e$.
 - **Blender 5.2 `ShaderNodeMix` Rule**: `ShaderNodeMix` reuses socket names (`"Result"`, `"A"`, `"B"`) across multiple types. **Always index sockets numerically**:
   - `data_type = "FLOAT"`: `inputs[0]` (Factor), `inputs[2]` (A), `inputs[3]` (B) -> `outputs[0]` (Result).
   - `data_type = "RGBA"`: `inputs[0]` (Factor), `inputs[6]` (A), `inputs[7]` (B) -> `outputs[2]` (Result).
+  - `data_type = "VECTOR"`: `inputs[0]` (Factor), `inputs[4]` (A), `inputs[5]` (B) -> `outputs[1]` (Result).
+- **Clamping a vector**: Vector Math has no clamp option, so `saturate` on a vector uses `ShaderNodeMapRange` with `data_type = "FLOAT_VECTOR"` (`inputs[6]` -> `outputs[1]`, default range `0..1`).
 - **Affine V-Flipped UVs**: Because `meshes.py` flips UVs on import (`v_bl = 1 - v_dx`), an affine shader transform `v_dx' = av * v_dx + bv` maps to `ShaderNodeMapping(vector_type='POINT')` via `Scale.y = av`, `Location.y = 1.0 - av - bv`.
-- **Blend Modes (`blendStateC`)**: Add new `(src_blend, dst_blend, blend_op)` combinations in `_classify_blend_state` and `_compile_analyzed_material`.
+- **Blend Modes (`blendStateC`)**: Add new `(src_blend, dst_blend, blend_op)` combinations in `_classify_blend_state` and `_build_shader`.
 
 ---
 
@@ -150,7 +154,13 @@ All Blender node building lives in [`io_scene_dxhr/importers/materials.py`](../i
 
 ### Verified Shader Families in `pc-w\det_adam_apt_a.drm`
 
-All 284 DX11 geometry materials (out of 304 total DX11 materials, plus 17 non-geometry and 3 missing-PS entries) across `pc-w\det_adam_apt_a.drm` and its loaded streamgroups/IMFs/objects parsed across 1,413 `ShaderLib`s with `0` DXBC failures, `0` unmapped opcodes, and `0` analyzer failures (`4` `fresnel_planar*` variants still report empty geometry outputs):
+The audit of `pc-w\det_adam_apt_a.drm` and its streamgroups, IMFs and objects finds 465 DX11 materials and 1,413 `ShaderLib`s, with `0` DXBC failures, `0` unmapped opcodes and `0` analyzer failures:
+
+- **380** geometry materials analyzed. **9** of them, all `fresnel_planar` or `fresnel_planar_scroll`, still report empty outputs.
+- **17** non-geometry materials.
+- **68** `missing-ps`, from 21 DRMs loaded only as dependencies of other objects. None are missing once the shader libraries of those DRMs are loaded too.
+
+Families seen:
 
 | Family | Capabilities / Roles Observed |
 | :--- | :--- |
