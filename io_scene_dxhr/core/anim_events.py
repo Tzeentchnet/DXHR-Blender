@@ -3,7 +3,7 @@
 A model's root Object, or the root DTPData of a shared animlib, holds a table of
 the clips it uses. Each entry can point to an event list: the engine's
 equivalent of Unreal AnimNotifies. The layout is described in
-docs/file-and-archive-formats.md, section 9.6.
+docs/file-and-archive-formats.md, sections 9.4 to 9.6.
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ EVENT_FPS = 30.0
 _EVENT_LIST_TYPE = (7, 19)  # DTPData, subtype 19
 _LIST_END = 0xFFFF
 _ENTRY_SIZE = 12
-_NODE_SIZE = 16
+_NODE_SIZE = 12
 _SAMPLE_NAME_SIZE = 30
 _SAMPLE_SUFFIX = "_preencode.wav"
 
@@ -261,8 +261,8 @@ class EventReader:
             return ()
         active.add(def_id)
         payload, names = sec.payload, []
-        # Nodes are {u32 type, ptr data, u32 definition ID, u32 0}, so each one shows
-        # up as a pointer with the definition's own ID after it.
+        # Nodes are {u32 type, ptr data, u32 definition ID}, so each one shows up as a
+        # pointer with the definition's own ID after it.
         for site in sorted(sec.fixupinfo):
             body = _local_target(sec, site)
             if body is None or site < 4 or site + 8 > len(payload) or body + 4 > len(payload):

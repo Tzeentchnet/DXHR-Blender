@@ -79,7 +79,7 @@ def build_dds_from_pcd9(data: bytes) -> tuple[int, int, int, int, bytes]:
         tex_class,
     ) = _PCD9_STRUCT.unpack_from(data, 0)
 
-    mip_count = max(1, num_mipmaps)
+    mip_count = num_mipmaps + 1  # The field counts the levels below the base one
     is_cube = bool(flags & 0x8000) or tex_class == TEX_CLASS_CUBE
     is_volume = bool(flags & 0x4000) and depth > 1
 
