@@ -279,6 +279,27 @@ def decode_anim_fragment(anim_ref: Reference) -> DecodedAnimation | None:
     )
 
 
+def _key_rest_pose(fcurves, bone_names, keyed: set[str], frame: float) -> None:
+    """Add one rest-pose key for each bone rotation/location path not in `keyed`.
+
+    Blender leaves unkeyed pose channels as they are when the active action
+    changes, so without these keys a clip inherits the previous clip's offsets.
+    """
+    for name in bone_names:
+        for prop, rest in (
+            ("rotation_quaternion", (1.0, 0.0, 0.0, 0.0)),
+            ("location", (0.0, 0.0, 0.0)),
+        ):
+            path = f'pose.bones["{name}"].{prop}'
+            if path in keyed:
+                continue
+            for comp, value in enumerate(rest):
+                fc = fcurves.new(path, index=comp)
+                fc.keyframe_points.add(1)
+                fc.keyframe_points.foreach_set("co", (frame, value))
+                fc.update()
+
+
 def apply_animation_to_armature(
     armature_obj: bpy.types.Object,
     anim: DecodedAnimation,
@@ -318,6 +339,7 @@ def apply_animation_to_armature(
     step = max(0.01, float(anim.time_per_key) / 100.0) * (fps / 30.0)
     frames_np = (np.arange(anim.key_count, dtype=np.float32) * step) + 1.0
 
+    keyed_paths: set[str] = set()
     for ch_idx, ch in enumerate(anim.channels):
         target = id_to_bone.get(ch.bone_id)
         if target is None and not id_to_bone:
@@ -340,6 +362,7 @@ def apply_animation_to_armature(
                 q_basis[k] = -q_basis[k]
 
         dp_rot = f'pose.bones["{bone_name}"].rotation_quaternion'
+        keyed_paths.add(dp_rot)
         for comp in range(4):
             fc = fcurves.new(dp_rot, index=comp)
             fc.keyframe_points.add(anim.key_count)
@@ -369,6 +392,7 @@ def apply_animation_to_armature(
                 loc_basis[k] = (lb.x, lb.y, lb.z)
 
             dp_loc = f'pose.bones["{bone_name}"].location'
+            keyed_paths.add(dp_loc)
             for comp in range(3):
                 fc = fcurves.new(dp_loc, index=comp)
                 fc.keyframe_points.add(anim.key_count)
@@ -377,6 +401,11 @@ def apply_animation_to_armature(
                 co[1::2] = loc_basis[:, comp]
                 fc.keyframe_points.foreach_set("co", co)
                 fc.update()
+
+    animatable = id_to_bone or idx_to_bone
+    _key_rest_pose(
+        fcurves, [info[0] for info in animatable.values()], keyed_paths, float(frames_np[0])
+    )
 
     # Ensure pose bones use QUATERNION rotation mode
     for pb in armature_obj.pose.bones:
