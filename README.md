@@ -1,5 +1,7 @@
 # Deus Ex: Human Revolution Importer (`io_scene_dxhr`) for Blender 5.2
 
+<img src="docs/images/top-new-features.webp" alt="Top new features: animation events as pose markers, root motion and bounding boxes, event export with glTF or as JSON, faster imports, materials with half as many nodes, original game names, a searchable clip picker, and clips that no longer inherit the previous clip's pose">
+
 A Blender 5.2+ add-on / extension to import **Deus Ex: Human Revolution (Director's Cut)** models, skeletons, animations, materials, textures, and levels directly from `BIGFILE.000`..`BIGFILE.008` or unpacked `pc-w/` directories.
 
 **[Download the latest release](https://github.com/Tzeentchnet/DXHR-Blender/releases/latest)** · Requires Blender 5.2+ and your own copy of the game.
@@ -99,9 +101,10 @@ Imported data keeps its game IDs and settings in custom properties, for use in s
 ## Credits
 
 - **zemmyang**: dumped the PS3 base and Director's Cut name lists that give imported animations, textures and bones their game names ([#1](https://github.com/Tzeentchnet/DXHR-Blender/issues/1)).
+- **Vincent Joyal**, Eidos-Montréal: [artwork](https://cdnb.artstation.com/p/assets/images/images/005/301/997/large/vincent-joyal-h-nsn-01.jpg) used, cropped and darkened, as the background of the new features image.
 
 ## License & Disclaimer
 
-Released under the [GNU GPL v3.0 or later](LICENSE), as declared in `blender_manifest.toml`.
+Released under the [GNU GPL v3.0 or later](LICENSE), as declared in `blender_manifest.toml`. The license does not cover the artwork behind the new features image, which belongs to its owners.
 
-This is an unofficial fan project, not affiliated with or endorsed by Eidos-Montréal or Square Enix. No game assets are included (only lists of file and asset names, used for labels): the add-on reads files from a copy of *Deus Ex: Human Revolution – Director's Cut* that you own. *Deus Ex* and all related assets are trademarks and property of their respective owners.
+This is an unofficial fan project, not affiliated with or endorsed by Eidos-Montréal or Square Enix. The add-on includes no game assets (only lists of file and asset names, used for labels): it reads files from a copy of *Deus Ex: Human Revolution – Director's Cut* that you own. *Deus Ex* and all related assets are trademarks and property of their respective owners.
