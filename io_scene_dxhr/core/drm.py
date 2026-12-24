@@ -6,6 +6,7 @@ import gzip
 import os
 import struct
 import zlib
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -184,6 +185,18 @@ class Reference:
         return 0 <= self.offset < len(self.section.payload)
 
 
+# zlib releases the GIL, but handing over a small chunk costs more than inflating it.
+_THREADED_CHUNK_SIZE = 32 * 1024
+_inflate_pool: ThreadPoolExecutor | None = None
+
+
+def _inflate_async(chunk: bytes) -> Future[bytes]:
+    global _inflate_pool
+    if _inflate_pool is None:
+        _inflate_pool = ThreadPoolExecutor(4, thread_name_prefix="dxhr_inflate")
+    return _inflate_pool.submit(zlib.decompress, chunk)
+
+
 def cdrm(data: bytes) -> bytes:
     """Decompress a CDRM container if present."""
     if len(data) < 16:
@@ -193,26 +206,31 @@ def cdrm(data: bytes) -> bytes:
         return data
 
     cursor = _align16(16 + count * 8)
-    outparts: list[bytes] = []
+    chunks: list[tuple[bytes | Future[bytes], int]] = []
     for info, packed_size in struct.iter_unpack("<II", data[16 : 16 + 8 * count]):
         unpacked_size = info >> 8
         dtype = info & 0xFF
         chunk = data[cursor : cursor + packed_size]
-        if dtype == 1:
-            pass
-        elif dtype == 2:
-            chunk = zlib.decompress(chunk)
-        else:
+        cursor += (packed_size + 0xF) & ~0xF
+        if dtype == 2:
+            threaded = unpacked_size >= _THREADED_CHUNK_SIZE
+            chunk = _inflate_async(chunk) if threaded else zlib.decompress(chunk)
+        elif dtype != 1:
             raise ValueError(f"Unsupported CDRM compression type: {dtype}")
+        chunks.append((chunk, unpacked_size))
+
+    outparts: list[bytes] = []
+    for chunk, unpacked_size in chunks:
+        if isinstance(chunk, Future):
+            chunk = chunk.result()
         if len(chunk) != unpacked_size:
             raise ValueError(
                 f"CDRM unpacked size mismatch: got {len(chunk)}, expected {unpacked_size}"
             )
-        pad = (16 - len(chunk)) & 0xF
         outparts.append(chunk)
+        pad = (16 - len(chunk)) & 0xF
         if pad:
             outparts.append(b"\x00" * pad)
-        cursor += (packed_size + 0xF) & ~0xF
     return b"".join(outparts)
 
 
@@ -373,10 +391,7 @@ def read_drm(
         s_id,
         language,
     ) in enumerate(raw_headers):
-        if (language & specmask) == specmask or (language & 0xBFFF0000) == 0xBFFF0000:
-            ty_id_to_index.setdefault((typeid, s_id), i)
-        else:
-            ty_id_to_index.setdefault((typeid, s_id), i)
+        ty_id_to_index.setdefault((typeid, s_id), i)
 
     sections: list[Section] = []
     for i, (

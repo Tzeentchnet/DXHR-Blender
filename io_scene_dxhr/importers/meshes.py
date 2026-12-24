@@ -178,8 +178,12 @@ def _build_blender_mesh(
         return bpy.data.meshes.new(name)
 
     # Filter duplicate faces (same sorted vertex triple) while preserving face order
-    sorted_tris = np.sort(tris, axis=1)
-    _, unique_idx = np.unique(sorted_tris, axis=0, return_index=True)
+    a, b, c = np.sort(tris, axis=1).astype(np.int64).T
+    base = int(c.max()) + 1
+    if base < 1 << 21:  # three indices fit in one int64
+        _, unique_idx = np.unique((a * base + b) * base + c, return_index=True)
+    else:
+        _, unique_idx = np.unique(np.stack((a, b, c), axis=1), axis=0, return_index=True)
     if len(unique_idx) < len(tris):
         unique_idx.sort()
         tris = tris[unique_idx]

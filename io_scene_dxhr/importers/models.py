@@ -71,13 +71,6 @@ def _normalize_drm_dep(dep: str) -> str:
     return d
 
 
-def _sync_shaderlibs_from_db(db: DRMDatabase, sh_reg: ShaderRegistry) -> None:
-    for drm_id, (dep_secs, _, _) in list(db.drm_cache.items()):
-        for sec in dep_secs:
-            if sec.typeid == 9:
-                sh_reg.register_section(sec, db.shaderlib_names.get(sec.s_id, drm_id))
-
-
 def _collect_slot_overrides(
     base_ref: Reference, slot_offsets: tuple[tuple[int, int], ...]
 ) -> dict[int, Reference]:
@@ -239,7 +232,7 @@ def _register_drm_with_deps(
             if dep_secs is not None:
                 dep_sections_list.append(dep_secs)
 
-    _sync_shaderlibs_from_db(db, sh_reg)
+    sh_reg.sync_from_db(db)
     for dep_secs in dep_sections_list:
         for sec in dep_secs:
             if sec.typeid == 5:

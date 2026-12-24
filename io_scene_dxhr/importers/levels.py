@@ -65,7 +65,6 @@ class LevelImportCache:
     tex_reg: TextureRegistry = field(default_factory=TextureRegistry)
     shader_reg: ShaderRegistry = field(default_factory=ShaderRegistry)
     mat_reg: MaterialRegistry | None = None
-    synced_sh_drms: set[str] = field(default_factory=set)
     # Keyed by lowercase DRM path or ("ref", drm_id, s_id, section index) -> list[bpy.types.Mesh]
     mesh_cache: dict[object, list[bpy.types.Mesh]] = field(default_factory=dict)
     loaded_streamgroups: set[str] = field(default_factory=set)
@@ -167,18 +166,7 @@ def import_level_from_db(
 
     tex_reg = cache.tex_reg
     shader_reg = cache.shader_reg
-    synced_sh_drms = cache.synced_sh_drms
-
-    def _sync_shaderlibs() -> None:
-        for drm_id, (d_secs, _, _) in list(db.drm_cache.items()):
-            if drm_id in synced_sh_drms:
-                continue
-            synced_sh_drms.add(drm_id)
-            for s in d_secs:
-                if s.typeid == 9:
-                    shader_reg.register_section(s, db.shaderlib_names.get(s.s_id, drm_id))
-
-    _sync_shaderlibs()
+    shader_reg.sync_from_db(db)
     mat_reg = cache.mat_reg
     _register_drm_assets(
         sections, unit_name, tex_reg, mat_reg, shader_reg, db.shaderlib_names
@@ -223,7 +211,7 @@ def import_level_from_db(
         key = ("ref", getattr(ref.sections, "drm_id", None), ref.section.s_id, ref.section.index)
         if key in mesh_cache:
             return mesh_cache[key]
-        _sync_shaderlibs()
+        shader_reg.sync_from_db(db)
         _register_drm_assets(
             ref.sections, unit_name, tex_reg, mat_reg, shader_reg, db.shaderlib_names
         )
@@ -269,7 +257,7 @@ def import_level_from_db(
         sg_sections, _sg_root, _sg_extra = db.load(full_path, load_dependencies=True)
         if sg_sections is None:
             return
-        _sync_shaderlibs()
+        shader_reg.sync_from_db(db)
         sg_coll = _get_or_create_collection(f"{unit_name}_SG_{sg_name}", sg_parent_coll)
         _register_drm_assets(
             sg_sections,

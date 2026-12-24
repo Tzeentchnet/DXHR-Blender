@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass, field
 
 import bpy
+import numpy as np
 
-from ..core.drm import MissingReference, Reference, Section
+from ..core.drm import DRMDatabase, MissingReference, Reference, Section
 from ..core.dxbc import SRV_DIM_TEXTURECUBE, DXBCProgram, extract_dxbc_from_shaderlib, parse_dxbc
 from .shader_analysis import (
     AnalyzedMaterial,
@@ -20,8 +20,14 @@ from .shader_analysis import (
     TexBinding,
     TexCube,
     UnOp,
+    add,
     analyze_pixel_shader,
+    div,
     expr_to_float,
+    max_e,
+    min_e,
+    sat,
+    unop,
 )
 from .textures import TEX_CLASS_2D, TEX_CLASS_CUBE, TEX_CLASS_NORMAL, TextureRegistry
 
@@ -60,6 +66,19 @@ class ShaderRegistry:
         self.raw_sections: dict[int, bytes] = {}
         self.names: dict[int, str] = {}
         self.cache: dict[tuple[int, int], DXBCProgram | None] = {}
+        self._synced_drms: set[str] = set()
+
+    def sync_from_db(self, db: DRMDatabase) -> None:
+        """Register the ShaderLibs of every DRM loaded since the last call."""
+        if len(self._synced_drms) == len(db.drm_cache):
+            return
+        for drm_id, (sections, _root, _extra) in db.drm_cache.items():
+            if drm_id in self._synced_drms:
+                continue
+            self._synced_drms.add(drm_id)
+            for sec in sections:
+                if sec.typeid == 9:
+                    self.register_section(sec, db.shaderlib_names.get(sec.s_id, drm_id))
 
     def register_section(self, sec: Section, drm_name: str = "") -> None:
         if sec.typeid == 9 and len(sec.payload) >= 16:
@@ -391,8 +410,99 @@ def _match_rgb_tex_sample(
     return None
 
 
+ScalarValue = tuple[bpy.types.NodeSocket | None, float]
+VectorValue = tuple[bpy.types.NodeSocket | None, tuple[float, float, float]]
+
+_SCALAR_UNARY = {
+    "abs": "ABSOLUTE",
+    "sqrt": "SQRT",
+    "frc": "FRACT",
+    "round_ni": "FLOOR",
+    "round_pi": "CEIL",
+    "round_z": "TRUNC",
+    "round_ne": "ROUND",
+    "sin": "SINE",
+    "cos": "COSINE",
+}
+_VECTOR_UNARY = {
+    "abs": "ABSOLUTE",
+    "frc": "FRACTION",
+    "round_ni": "FLOOR",
+    "round_pi": "CEIL",
+    "sin": "SINE",
+    "cos": "COSINE",
+}
+_SCALAR_BINARY = {
+    "add": "ADD",
+    "mul": "MULTIPLY",
+    "div": "DIVIDE",
+    "min": "MINIMUM",
+    "max": "MAXIMUM",
+    "lt": "LESS_THAN",
+}
+_VECTOR_BINARY = {
+    "add": "ADD",
+    "mul": "MULTIPLY",
+    "div": "DIVIDE",
+    "min": "MINIMUM",
+    "max": "MAXIMUM",
+}
+_COMMUTATIVE = frozenset({"add", "mul", "min", "max"})
+_VERTEX_COLOR = ("COL_R", "COL_G", "COL_B")
+
+Triplet = tuple[Expr, Expr, Expr]
+
+
+def _same_kind(a: Expr, b: Expr) -> bool:
+    """Whether two channels' expressions could compile into one vector node."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, (UnOp, BinOp)):
+        return a.op == b.op
+    if isinstance(a, Tex2D):
+        return a.tex_id == b.tex_id and a.u == b.u and a.v == b.v
+    return True
+
+
+def _split_operands(op: str, rgb: Triplet) -> tuple[Triplet, Triplet] | None:
+    """Split `(a.r op b.r, a.g op b.g, a.b op b.b)` into the triplets `a` and `b`.
+
+    Folding drops `1 * x` and `0 + x`, so a tint like (1.0, 0.8, 0.8) leaves one
+    channel without the operation; such channels get the constant back.
+    """
+    pairs: list[tuple[Expr, Expr]] = []
+    padded = False
+    for e in rgb:
+        if isinstance(e, BinOp) and e.op == op:
+            pairs.append((e.a, e.b))
+        elif op == "mul" and isinstance(e, UnOp) and e.op == "neg":
+            pairs.append((Const(-1.0), e.a))
+            padded = True
+        elif op in ("add", "mul"):
+            pairs.append((Const(1.0 if op == "mul" else 0.0), e))
+            padded = True
+        else:
+            return None
+    # Folding always puts a constant operand first.
+    if padded and not all(isinstance(x, Const) for x, _ in pairs):
+        return None
+    first = pairs[0]
+    if op in _COMMUTATIVE:
+        for i in (1, 2):
+            x, y = pairs[i]
+            if not (_same_kind(first[0], x) and _same_kind(first[1], y)) and (
+                _same_kind(first[0], y) and _same_kind(first[1], x)
+            ):
+                pairs[i] = (y, x)
+    return tuple(p[0] for p in pairs), tuple(p[1] for p in pairs)
+
+
 class _ExprNodeCompiler:
-    """Compiles symbolic `Expr` AST trees into compact Blender 5.2 shader nodes."""
+    """Compiles symbolic `Expr` AST trees into compact Blender 5.2 shader nodes.
+
+    Every node write re-runs the node tree update, whose cost grows with the tree, so
+    fewer nodes is what makes this fast: RGB triplets go through vector nodes.
+    """
 
     def __init__(
         self,
@@ -408,90 +518,82 @@ class _ExprNodeCompiler:
 
         # Keyed by the expression itself: Expr nodes hash and compare structurally, so equal
         # subexpressions built separately by the shader analysis share one set of nodes.
-        self._scalar_cache: dict[tuple[Expr, str], tuple[bpy.types.NodeSocket | None, float]] = {}
+        self._scalar_cache: dict[tuple[Expr, str], ScalarValue] = {}
+        self._vector_cache: dict[tuple[Triplet, str], VectorValue] = {}
+        self._uv_map_cache: dict[str, bpy.types.ShaderNodeUVMap] = {}
         self._uv_sep_cache: dict[str, tuple[bpy.types.NodeSocket, bpy.types.NodeSocket]] = {}
         self._col_attr_node: bpy.types.ShaderNodeAttribute | None = None
         self._col_sep_node: bpy.types.ShaderNodeSeparateColor | None = None
         self._tex_cache: dict[tuple[int, Expr, Expr, str], bpy.types.ShaderNodeTexImage] = {}
         self._tex_sep_cache: dict[bpy.types.ShaderNodeTexImage, bpy.types.ShaderNodeSeparateColor] = {}
         self._ndotv_sock: bpy.types.NodeSocket | None = None
-        self._nx_y = 0
 
-    def _next_x(self) -> int:
-        self._nx_y -= 1
-        return -900 + (self._nx_y % 4) * 140
+    def _wire(self, value: ScalarValue | VectorValue, dst: bpy.types.NodeSocket) -> None:
+        if value[0] is not None:
+            self.links.new(value[0], dst)
+        elif dst.default_value != value[1]:
+            dst.default_value = value[1]
 
-    def _new_math(
-        self,
-        op: str,
-        a: tuple[bpy.types.NodeSocket | None, float],
-        b: tuple[bpy.types.NodeSocket | None, float] | None = None,
-        *,
-        use_clamp: bool = False,
-        x: int = -400,
-        y: int = 0,
-    ) -> tuple[bpy.types.NodeSocket, float]:
+    def _new_math(self, op: str, *args: ScalarValue, use_clamp: bool = False) -> ScalarValue:
         m = self.nodes.new("ShaderNodeMath")
-        m.operation = op
-        if use_clamp:  # every RNA write re-runs the node tree update; False is the default
+        if op != "ADD":  # the default
+            m.operation = op
+        if use_clamp:
             m.use_clamp = True
-        m.location = (x, y)
-        if a[0] is not None:
-            self.links.new(a[0], m.inputs[0])
-        else:
-            m.inputs[0].default_value = a[1]
-        if b is not None:
-            if b[0] is not None:
-                self.links.new(b[0], m.inputs[1])
-            else:
-                m.inputs[1].default_value = b[1]
+        for value, dst in zip(args, m.inputs):
+            self._wire(value, dst)
         return m.outputs[0], 0.0
+
+    def new_vector_math(self, op: str, *args: VectorValue) -> VectorValue:
+        m = self.nodes.new("ShaderNodeVectorMath")
+        if op != "ADD":
+            m.operation = op
+        for value, dst in zip(args, m.inputs):
+            self._wire(value, dst)
+        return m.outputs[0], (0.0, 0.0, 0.0)
+
+    def _get_uv_map(self, layer_name: str) -> bpy.types.ShaderNodeUVMap:
+        uv = self._uv_map_cache.get(layer_name)
+        if uv is None:
+            uv = self._uv_map_cache[layer_name] = self.nodes.new("ShaderNodeUVMap")
+            uv.uv_map = layer_name
+        return uv
 
     def _get_uv_sep(self, layer_name: str) -> tuple[bpy.types.NodeSocket, bpy.types.NodeSocket]:
         cached = self._uv_sep_cache.get(layer_name)
         if cached is not None:
             return cached
-        uv = self.nodes.new("ShaderNodeUVMap")
-        uv.uv_map = layer_name
-        uv.location = (-1350, 100 if layer_name == "TexCoord1" else -120)
         sep = self.nodes.new("ShaderNodeSeparateXYZ")
-        sep.location = (-1160, 100 if layer_name == "TexCoord1" else -120)
-        self.links.new(uv.outputs["UV"], sep.inputs["Vector"])
+        self.links.new(self._get_uv_map(layer_name).outputs["UV"], sep.inputs["Vector"])
         # Note: mesh stores v_blender = 1 - v_dx, so v_dx = 1 - sep.Y
-        inv_v = self.nodes.new("ShaderNodeMath")
-        inv_v.operation = "SUBTRACT"
-        inv_v.location = (-980, (100 if layer_name == "TexCoord1" else -120) - 60)
-        inv_v.inputs[0].default_value = 1.0
-        self.links.new(sep.outputs["Y"], inv_v.inputs[1])
-        pair = (sep.outputs["X"], inv_v.outputs[0])
+        inv_v, _ = self._new_math("SUBTRACT", (None, 1.0), (sep.outputs["Y"], 0.0))
+        pair = (sep.outputs["X"], inv_v)
         self._uv_sep_cache[layer_name] = pair
         return pair
 
-    def _get_col_attr(self) -> tuple[bpy.types.ShaderNodeAttribute, bpy.types.ShaderNodeSeparateColor]:
+    def _get_col_attr(self) -> bpy.types.ShaderNodeAttribute:
         if self._col_attr_node is None:
-            attr = self.nodes.new("ShaderNodeAttribute")
-            attr.attribute_name = "Color1"
-            attr.location = (-1250, -340)
-            sep = self.nodes.new("ShaderNodeSeparateColor")
-            sep.location = (-1040, -340)
-            self.links.new(attr.outputs["Color"], sep.inputs["Color"])
-            self._col_attr_node = attr
-            self._col_sep_node = sep
-        assert self._col_sep_node is not None
-        return self._col_attr_node, self._col_sep_node
+            self._col_attr_node = self.nodes.new("ShaderNodeAttribute")
+            self._col_attr_node.attribute_name = "Color1"
+        return self._col_attr_node
+
+    def _get_col_channel(self, name: str) -> bpy.types.NodeSocket:
+        if name == "COL_A":
+            return self._get_col_attr().outputs["Alpha"]
+        if self._col_sep_node is None:
+            self._col_sep_node = self.nodes.new("ShaderNodeSeparateColor")
+            self.links.new(self._get_col_attr().outputs["Color"], self._col_sep_node.inputs["Color"])
+        return self._col_sep_node.outputs[_VERTEX_COLOR.index(name)]
 
     def _get_ndotv(self) -> bpy.types.NodeSocket:
         if self._ndotv_sock is not None:
             return self._ndotv_sock
         geom = self.nodes.new("ShaderNodeNewGeometry")
-        geom.location = (-1150, -540)
         dot = self.nodes.new("ShaderNodeVectorMath")
         dot.operation = "DOT_PRODUCT"
-        dot.location = (-940, -540)
         self.links.new(geom.outputs["Normal"], dot.inputs[0])
         self.links.new(geom.outputs["Incoming"], dot.inputs[1])
         cl = self.nodes.new("ShaderNodeClamp")
-        cl.location = (-740, -540)
         self.links.new(dot.outputs["Value"], cl.inputs["Value"])
         self._ndotv_sock = cl.outputs["Result"]
         return self._ndotv_sock
@@ -510,9 +612,9 @@ class _ExprNodeCompiler:
 
         tnode = self.nodes.new("ShaderNodeTexImage")
         tnode.image = loaded.image
-        tnode.extension = "EXTEND" if (loaded.wrap_flags & 3) == 0 else "REPEAT"
+        if (loaded.wrap_flags & 3) == 0:
+            tnode.extension = "EXTEND"
         tnode.label = f"id=0x{tex.tex_id:04x} slot={tex.slot} ({colorspace})"
-        tnode.location = (-720, 320 - len(self._tex_cache) * 260)
 
         # Build UV vector: fast UVMap + Mapping for affine, general CombineXYZ otherwise
         au = _match_affine_uv(tex.u)
@@ -524,18 +626,13 @@ class _ExprNodeCompiler:
             and av[0].endswith("_V")
             and au[0][:3] == av[0][:3]
         ):
-            layer_name = "TexCoord1" if au[0].startswith("UV1") else "TexCoord2"
-            uv_map = self.nodes.new("ShaderNodeUVMap")
-            uv_map.uv_map = layer_name
-            uv_map.location = (-1180, tnode.location[1])
+            uv_map = self._get_uv_map("TexCoord1" if au[0].startswith("UV1") else "TexCoord2")
             _, au_s, bu_o = au
             _, av_s, bv_o = av
             if abs(au_s - 1.0) < 1e-5 and abs(av_s - 1.0) < 1e-5 and abs(bu_o) < 1e-5 and abs(bv_o) < 1e-5:
                 self.links.new(uv_map.outputs["UV"], tnode.inputs["Vector"])
             else:
                 mapping = self.nodes.new("ShaderNodeMapping")
-                mapping.vector_type = "POINT"
-                mapping.location = (-960, tnode.location[1])
                 mapping.inputs["Scale"].default_value = (au_s, av_s, 1.0)
                 mapping.inputs["Location"].default_value = (bu_o, 1.0 - av_s - bv_o, 0.0)
                 self.links.new(uv_map.outputs["UV"], mapping.inputs["Vector"])
@@ -544,46 +641,30 @@ class _ExprNodeCompiler:
             su = self.compile_scalar(tex.u, "Non-Color")
             sv = self.compile_scalar(tex.v, "Non-Color")
             # Convert DX V -> Blender V = 1 - sv
-            sv_bl = self._new_math("SUBTRACT", (None, 1.0), sv, x=-980, y=int(tnode.location[1]) - 60)
+            sv_bl = self._new_math("SUBTRACT", (None, 1.0), sv)
             comb = self.nodes.new("ShaderNodeCombineXYZ")
-            comb.location = (-860, tnode.location[1])
-            if su[0] is not None:
-                self.links.new(su[0], comb.inputs["X"])
-            else:
-                comb.inputs["X"].default_value = su[1]
-            self.links.new(sv_bl[0], comb.inputs["Y"])
+            self._wire(su, comb.inputs["X"])
+            self._wire(sv_bl, comb.inputs["Y"])
             self.links.new(comb.outputs["Vector"], tnode.inputs["Vector"])
 
         self._tex_cache[key] = tnode
         return tnode
 
-    def compile_scalar(
-        self, e: Expr, default_cs: str = "Non-Color"
-    ) -> tuple[bpy.types.NodeSocket | None, float]:
+    def compile_scalar(self, e: Expr, default_cs: str = "Non-Color") -> ScalarValue:
         ckey = (e, default_cs)
         cached = self._scalar_cache.get(ckey)
         if cached is not None:
             return cached
 
-        res: tuple[bpy.types.NodeSocket | None, float]
+        res: ScalarValue
         if isinstance(e, Const):
             res = (None, e.val)
         elif isinstance(e, Sym):
-            if e.name == "UV1_U":
-                res = (self._get_uv_sep("TexCoord1")[0], 0.0)
-            elif e.name == "UV1_V":
-                res = (self._get_uv_sep("TexCoord1")[1], 0.0)
-            elif e.name == "UV2_U":
-                res = (self._get_uv_sep("TexCoord2")[0], 0.0)
-            elif e.name == "UV2_V":
-                res = (self._get_uv_sep("TexCoord2")[1], 0.0)
-            elif e.name in ("COL_R", "COL_G", "COL_B"):
-                _, sep = self._get_col_attr()
-                ch = {"COL_R": "Red", "COL_G": "Green", "COL_B": "Blue"}[e.name]
-                res = (sep.outputs[ch], 0.0)
-            elif e.name == "COL_A":
-                attr, _ = self._get_col_attr()
-                res = (attr.outputs["Alpha"], 0.0)
+            if e.name in ("UV1_U", "UV1_V", "UV2_U", "UV2_V"):
+                layer_name = "TexCoord1" if e.name.startswith("UV1") else "TexCoord2"
+                res = (self._get_uv_sep(layer_name)[e.name.endswith("_V")], 0.0)
+            elif e.name in _VERTEX_COLOR or e.name == "COL_A":
+                res = (self._get_col_channel(e.name), 0.0)
             elif e.name == "NDOTV":
                 res = (self._get_ndotv(), 0.0)
             else:
@@ -601,113 +682,159 @@ class _ExprNodeCompiler:
                 sep = self._tex_sep_cache.get(tnode)
                 if sep is None:
                     sep = self.nodes.new("ShaderNodeSeparateColor")
-                    sep.location = (tnode.location[0] + 270, tnode.location[1] - 40)
                     self.links.new(tnode.outputs["Color"], sep.inputs["Color"])
                     self._tex_sep_cache[tnode] = sep
                 res = (sep.outputs[e.channel], 0.0)
         elif isinstance(e, UnOp):
-            sa = self.compile_scalar(e.a, default_cs)
-            x = -460
-            if e.op == "neg":
-                res = self._new_math("MULTIPLY", sa, (None, -1.0), x=x)
-            elif e.op == "abs":
-                res = self._new_math("ABSOLUTE", sa, x=x)
-            elif e.op == "sat":
-                cl = self.nodes.new("ShaderNodeClamp")
-                cl.location = (x, 0)
-                if sa[0] is not None:
-                    self.links.new(sa[0], cl.inputs["Value"])
-                else:
-                    cl.inputs["Value"].default_value = sa[1]
-                res = (cl.outputs["Result"], 0.0)
-            elif e.op == "sqrt":
-                res = self._new_math("SQRT", sa, x=x)
-            elif e.op == "rsq":
-                sq = self._new_math("SQRT", sa, x=x - 80)
-                res = self._new_math("DIVIDE", (None, 1.0), sq, x=x)
-            elif e.op == "exp":
-                res = self._new_math("POWER", (None, 2.0), sa, x=x)
-            elif e.op == "log":
-                res = self._new_math("LOGARITHM", sa, (None, 2.0), x=x)
-            elif e.op == "frc":
-                res = self._new_math("FRACT", sa, x=x)
-            elif e.op == "round_ni":
-                res = self._new_math("FLOOR", sa, x=x)
-            elif e.op == "round_pi":
-                res = self._new_math("CEIL", sa, x=x)
-            elif e.op == "round_z":
-                res = self._new_math("TRUNC", sa, x=x)
-            elif e.op == "round_ne":
-                res = self._new_math("ROUND", sa, x=x)
-            elif e.op == "sin":
-                res = self._new_math("SINE", sa, x=x)
-            elif e.op == "cos":
-                res = self._new_math("COSINE", sa, x=x)
-            else:
-                res = sa
+            res = self._compile_unary(e, default_cs)
         elif isinstance(e, BinOp):
-            sa = self.compile_scalar(e.a, default_cs)
-            sb = self.compile_scalar(e.b, default_cs)
-            x = -360
-            op_map = {
-                "add": "ADD",
-                "mul": "MULTIPLY",
-                "div": "DIVIDE",
-                "min": "MINIMUM",
-                "max": "MAXIMUM",
-                "lt": "LESS_THAN",
-            }
-            if e.op in op_map:
-                res = self._new_math(op_map[e.op], sa, sb, x=x)
-            elif e.op == "ge":
-                lt = self._new_math("LESS_THAN", sa, sb, x=x - 80)
-                res = self._new_math("SUBTRACT", (None, 1.0), lt, x=x)
-            elif e.op in ("eq", "ne"):
-                cmp_node = self.nodes.new("ShaderNodeMath")
-                cmp_node.operation = "COMPARE"
-                cmp_node.location = (x, 0)
-                if sa[0] is not None:
-                    self.links.new(sa[0], cmp_node.inputs[0])
-                else:
-                    cmp_node.inputs[0].default_value = sa[1]
-                if sb[0] is not None:
-                    self.links.new(sb[0], cmp_node.inputs[1])
-                else:
-                    cmp_node.inputs[1].default_value = sb[1]
-                cmp_node.inputs[2].default_value = 1e-4
-                if e.op == "eq":
-                    res = (cmp_node.outputs[0], 0.0)
-                else:
-                    res = self._new_math("SUBTRACT", (None, 1.0), (cmp_node.outputs[0], 0.0), x=x + 80)
-            else:
-                res = sa
+            res = self._compile_binary(e, default_cs)
         elif isinstance(e, Select):
             sc = self.compile_scalar(e.cond, default_cs)
             sa = self.compile_scalar(e.a, default_cs)
             sb = self.compile_scalar(e.b, default_cs)
+            # FLOAT is the default data type; sockets: 0=Factor, 2=A (when 0), 3=B (when 1)
             mix = self.nodes.new("ShaderNodeMix")
-            mix.data_type = "FLOAT"
-            mix.clamp_factor = True
-            mix.location = (-320, 0)
-            # Blender 5.2 FLOAT Mix sockets: 0=Factor, 2=A (when 0), 3=B (when 1) -> out 0
-            if sc[0] is not None:
-                self.links.new(sc[0], mix.inputs[0])
-            else:
-                mix.inputs[0].default_value = sc[1]
-            if sb[0] is not None:
-                self.links.new(sb[0], mix.inputs[2])
-            else:
-                mix.inputs[2].default_value = sb[1]
-            if sa[0] is not None:
-                self.links.new(sa[0], mix.inputs[3])
-            else:
-                mix.inputs[3].default_value = sa[1]
+            self._wire(sc, mix.inputs[0])
+            self._wire(sb, mix.inputs[2])
+            self._wire(sa, mix.inputs[3])
             res = (mix.outputs[0], 0.0)
         else:
             res = (None, 0.0)
 
         self._scalar_cache[ckey] = res
         return res
+
+    def _is_new(self, e: Expr, cs: str) -> bool:
+        return (e, cs) not in self._scalar_cache
+
+    def _compile_unary(self, e: UnOp, cs: str) -> ScalarValue:
+        if e.op == "sat" and isinstance(e.a, BinOp) and self._is_new(e.a, cs):
+            return self._compile_binary(e.a, cs, use_clamp=True)
+        sa = self.compile_scalar(e.a, cs)
+        if e.op in _SCALAR_UNARY:
+            return self._new_math(_SCALAR_UNARY[e.op], sa)
+        if e.op == "neg":
+            return self._new_math("MULTIPLY", sa, (None, -1.0))
+        if e.op == "sat":
+            cl = self.nodes.new("ShaderNodeClamp")
+            self._wire(sa, cl.inputs["Value"])
+            return cl.outputs["Result"], 0.0
+        if e.op == "rsq":
+            return self._new_math("INVERSE_SQRT", sa)
+        if e.op == "exp":
+            return self._new_math("POWER", (None, 2.0), sa)
+        if e.op == "log":
+            return self._new_math("LOGARITHM", sa, (None, 2.0))
+        return sa
+
+    def _compile_binary(self, e: BinOp, cs: str, *, use_clamp: bool = False) -> ScalarValue:
+        if e.op == "add":
+            for x, y in ((e.a, e.b), (e.b, e.a)):
+                if isinstance(y, UnOp) and y.op == "neg" and self._is_new(y, cs):
+                    sx, sy = self.compile_scalar(x, cs), self.compile_scalar(y.a, cs)
+                    return self._new_math("SUBTRACT", sx, sy, use_clamp=use_clamp)
+                if isinstance(y, BinOp) and y.op == "mul" and self._is_new(y, cs):
+                    args = [self.compile_scalar(v, cs) for v in (y.a, y.b, x)]
+                    return self._new_math("MULTIPLY_ADD", *args, use_clamp=use_clamp)
+
+        sa = self.compile_scalar(e.a, cs)
+        sb = self.compile_scalar(e.b, cs)
+        if e.op in _SCALAR_BINARY:
+            return self._new_math(_SCALAR_BINARY[e.op], sa, sb, use_clamp=use_clamp)
+        if e.op == "ge":
+            return self._new_math("SUBTRACT", (None, 1.0), self._new_math("LESS_THAN", sa, sb))
+        if e.op in ("eq", "ne"):
+            equal = self._new_math("COMPARE", sa, sb, (None, 1e-4))
+            return equal if e.op == "eq" else self._new_math("SUBTRACT", (None, 1.0), equal)
+        return sa
+
+    def compile_vector(self, rgb: Triplet, cs: str) -> VectorValue:
+        """Compile three channels into one socket, with vector nodes where they share a shape."""
+        key = (rgb, cs)
+        res = self._vector_cache.get(key)
+        if res is None:
+            res = self._vector_cache[key] = self._compile_vector(rgb, cs)
+        return res
+
+    def _compile_vector(self, rgb: Triplet, cs: str) -> VectorValue:
+        r, g, b = rgb
+        if isinstance(r, Const) and isinstance(g, Const) and isinstance(b, Const):
+            return None, (r.val, g.val, b.val)
+        if r == g == b:
+            sock, val = self.compile_scalar(r, cs)  # a float socket feeds all three channels
+            return sock, (val, val, val)
+
+        if _same_kind(r, g) and _same_kind(r, b):
+            if isinstance(r, Tex2D) and (r.channel, g.channel, b.channel) == (0, 1, 2):
+                tnode = self._get_tex_node(r, "Non-Color" if r.is_normal else cs)
+                return (tnode.outputs["Color"] if tnode is not None else None), (0.0, 0.0, 0.0)
+            if isinstance(r, Sym) and (r.name, g.name, b.name) == _VERTEX_COLOR:
+                return self._get_col_attr().outputs["Color"], (0.0, 0.0, 0.0)
+            if isinstance(r, UnOp):
+                res = self._compile_vector_unary(r.op, (r.a, g.a, b.a), cs)
+                if res is not None:
+                    return res
+            if isinstance(r, Select) and r.cond == g.cond == b.cond:
+                factor = self.compile_scalar(r.cond, cs)
+                on = self.compile_vector((r.a, g.a, b.a), cs)
+                off = self.compile_vector((r.b, g.b, b.b), cs)
+                mix = self.nodes.new("ShaderNodeMix")
+                mix.data_type = "VECTOR"  # sockets: 0=Factor, 4=A (when 0), 5=B (when 1)
+                self._wire(factor, mix.inputs[0])
+                self._wire(off, mix.inputs[4])
+                self._wire(on, mix.inputs[5])
+                return mix.outputs[1], (0.0, 0.0, 0.0)
+
+        for op in dict.fromkeys(e.op for e in rgb if isinstance(e, BinOp)):
+            if op in _VECTOR_BINARY:
+                operands = _split_operands(op, rgb)
+                if operands is not None:
+                    return self._compile_vector_binary(op, *operands, cs)
+
+        # Channels computed differently: build each one and join them.
+        channels = [self.compile_scalar(e, cs) for e in rgb]
+        if all(sock is None for sock, _ in channels):
+            return None, tuple(val for _, val in channels)
+        comb = self.nodes.new("ShaderNodeCombineXYZ")
+        for value, dst in zip(channels, comb.inputs):
+            self._wire(value, dst)
+        return comb.outputs["Vector"], (0.0, 0.0, 0.0)
+
+    def _compile_vector_unary(self, op: str, a: Triplet, cs: str) -> VectorValue | None:
+        if op in _VECTOR_UNARY:
+            return self.new_vector_math(_VECTOR_UNARY[op], self.compile_vector(a, cs))
+        if op == "neg":
+            return self.new_vector_math(
+                "MULTIPLY", self.compile_vector(a, cs), (None, (-1.0, -1.0, -1.0))
+            )
+        if op == "exp":
+            return self.new_vector_math("POWER", (None, (2.0, 2.0, 2.0)), self.compile_vector(a, cs))
+        if op == "sat":
+            va = self.compile_vector(a, cs)
+            clamp = self.nodes.new("ShaderNodeMapRange")  # defaults map 0..1 to 0..1, clamped
+            clamp.data_type = "FLOAT_VECTOR"
+            self._wire(va, clamp.inputs[6])
+            return clamp.outputs[1], (0.0, 0.0, 0.0)
+        return None
+
+    def _compile_vector_binary(self, op: str, a: Triplet, b: Triplet, cs: str) -> VectorValue:
+        if op == "add":
+            for x, y in ((a, b), (b, a)):
+                if (y, cs) in self._vector_cache or y[0] == y[1] == y[2]:
+                    continue
+                if all(isinstance(e, UnOp) and e.op == "neg" for e in y):
+                    negated = tuple(e.a for e in y)
+                    vx, vy = self.compile_vector(x, cs), self.compile_vector(negated, cs)
+                    return self.new_vector_math("SUBTRACT", vx, vy)
+                if any(isinstance(e, BinOp) and e.op == "mul" for e in y):
+                    factors = _split_operands("mul", y)
+                    if factors is not None:
+                        args = [self.compile_vector(v, cs) for v in (*factors, x)]
+                        return self.new_vector_math("MULTIPLY_ADD", *args)
+        return self.new_vector_math(
+            _VECTOR_BINARY[op], self.compile_vector(a, cs), self.compile_vector(b, cs)
+        )
 
     def compile_rgb(
         self,
@@ -736,28 +863,59 @@ class _ExprNodeCompiler:
                 if all(abs(t - 1.0) < 1e-5 for t in tint):
                     return tnode.outputs["Color"], (1.0, 1.0, 1.0, 1.0)
                 tl = tuple(_srgb_to_linear(t) if is_color_data else t for t in tint)
-                mul_rgb = self.nodes.new("ShaderNodeMix")
-                mul_rgb.data_type = "RGBA"
-                mul_rgb.blend_type = "MULTIPLY"
-                mul_rgb.clamp_result = False
-                mul_rgb.location = (-220, int(tnode.location[1]))
-                mul_rgb.inputs[0].default_value = 1.0
-                self.links.new(tnode.outputs["Color"], mul_rgb.inputs[6])
-                mul_rgb.inputs[7].default_value = (tl[0], tl[1], tl[2], 1.0)
-                return mul_rgb.outputs[2], (1.0, 1.0, 1.0, 1.0)
+                sock, _ = self.new_vector_math("MULTIPLY", (tnode.outputs["Color"], tl), (None, tl))
+                return sock, (1.0, 1.0, 1.0, 1.0)
 
-        # Convert sRGB constant tint triplets where explicit `tint * x` is nested?
-        sr = self.compile_scalar(r, cs)
-        sg = self.compile_scalar(g, cs)
-        sb = self.compile_scalar(b, cs)
+        if fr is None and fg is None and fb is None:
+            sock, val = self.compile_vector((r, g, b), cs)
+            return sock, (*(_srgb_to_linear(v) if is_color_data else v for v in val), 1.0)
+
+        # Constant channels are authored colors, so they take the same sRGB conversion as
+        # an all-constant triplet.
         comb = self.nodes.new("ShaderNodeCombineColor")
-        comb.location = (-180, 120 if is_color_data else -140)
-        for idx, (sock, val) in enumerate((sr, sg, sb)):
-            if sock is not None:
-                self.links.new(sock, comb.inputs[idx])
-            else:
-                comb.inputs[idx].default_value = _srgb_to_linear(val) if is_color_data else val
+        for e, dst in zip((r, g, b), comb.inputs):
+            sock, val = self.compile_scalar(e, cs)
+            self._wire((sock, _srgb_to_linear(val) if is_color_data else val), dst)
         return comb.outputs["Color"], (1.0, 1.0, 1.0, 1.0)
+
+
+# Rough on-screen heights, for spacing nodes in a column.
+_NODE_HEIGHTS = {
+    "ShaderNodeBsdfPrincipled": 720,
+    "ShaderNodeTexImage": 300,
+    "ShaderNodeMapping": 380,
+    "ShaderNodeMix": 260,
+    "ShaderNodeMapRange": 420,
+    "ShaderNodeAttribute": 200,
+    "ShaderNodeNewGeometry": 260,
+}
+_COLUMN_WIDTH = 300
+
+
+def _layout_nodes(nodes: bpy.types.Nodes, links: bpy.types.NodeLinks) -> None:
+    """Arrange a tree in columns by distance from the output, in a single write."""
+    order = {node.name: i for i, node in enumerate(nodes)}
+    sources: dict[int, list[int]] = {}
+    for link in links:
+        sources.setdefault(order[link.to_node.name], []).append(order[link.from_node.name])
+
+    column = [0] * len(order)
+    stack = [i for i, node in enumerate(nodes) if node.bl_idname == "ShaderNodeOutputMaterial"]
+    while stack:
+        i = stack.pop()
+        for src in sources.get(i, ()):
+            if column[src] < column[i] + 1:
+                column[src] = column[i] + 1
+                stack.append(src)
+
+    locations = np.zeros(len(order) * 2, dtype=np.float32)
+    next_y: dict[int, float] = {}
+    for i, node in enumerate(nodes):
+        y = next_y.get(column[i], 0.0)
+        locations[i * 2] = -column[i] * _COLUMN_WIDTH
+        locations[i * 2 + 1] = y
+        next_y[column[i]] = y - _NODE_HEIGHTS.get(node.bl_idname, 200)
+    nodes.foreach_set("location", locations)
 
 
 def _wire_scalar_or_value(
@@ -907,7 +1065,6 @@ class MaterialRegistry:
             suffix = "_" + "_".join(f"{t:x}" for t in instance_tex_ids[:2])
         mat_name = f"{basename}_{s_id:04x}{suffix}"
         mat = bpy.data.materials.new(mat_name)
-        mat.use_nodes = True
 
         blend_c = mat_ref.u32(0x0C)
         fade_mode = mat_ref.u16(0x16)
@@ -973,7 +1130,6 @@ class MaterialRegistry:
                 dst_blend=dst_blend,
                 alpha_threshold=alpha_threshold,
                 basename=basename,
-                color_sub=color_sub,
             )
             return mat
 
@@ -1000,52 +1156,57 @@ class MaterialRegistry:
         dst_blend: int,
         alpha_threshold: float,
         basename: str,
-        color_sub: SubMaterialInfo | None,
     ) -> None:
-        tree = mat.node_tree
-        nodes = tree.nodes
-        links = tree.links
-
-        bsdf = nodes.get("Principled BSDF")
-        out_node = nodes.get("Material Output")
-        if out_node is None:
-            out_node = nodes.new("ShaderNodeOutputMaterial")
-            out_node.location = (520, 0)
-
+        nodes = mat.node_tree.nodes
+        links = mat.node_tree.links
+        # Node writes are cheaper while no output is connected, so it is added last.
+        nodes.clear()
         comp = _ExprNodeCompiler(nodes, links, self.tex_registry, basename)
+        shader = self._build_shader(
+            comp=comp,
+            analyzed=analyzed,
+            blend_mode=blend_mode,
+            src_blend=src_blend,
+            dst_blend=dst_blend,
+            alpha_threshold=alpha_threshold,
+        )
+        out_node = nodes.new("ShaderNodeOutputMaterial")
+        links.new(shader, out_node.inputs["Surface"])
+        _layout_nodes(nodes, links)
+
+    def _build_shader(
+        self,
+        *,
+        comp: _ExprNodeCompiler,
+        analyzed: AnalyzedMaterial,
+        blend_mode: str,
+        src_blend: int,
+        dst_blend: int,
+        alpha_threshold: float,
+    ) -> bpy.types.NodeSocket:
+        """Build the material's shader nodes and return the socket for the output."""
+        nodes, links = comp.nodes, comp.links
 
         # --- MODULATE decals (`blendStateC` 0x47460461 / 0x47200201) ---
         if blend_mode == "MODULATE":
-            if bsdf is not None:
-                nodes.remove(bsdf)
             transp = nodes.new("ShaderNodeBsdfTransparent")
-            transp.location = (220, 0)
             src_rgb = analyzed.emission or analyzed.base_color
             if src_rgb is not None:
                 if src_blend == 6 and dst_blend == 4 and analyzed.alpha is not None:
                     # `dst * (src + srcA)` -> Transparent BSDF color = clamp(src + srcA, 0, 1)
-                    mod_r = self._expr_add_clamp(src_rgb[0], analyzed.alpha)
-                    mod_g = self._expr_add_clamp(src_rgb[1], analyzed.alpha)
-                    mod_b = self._expr_add_clamp(src_rgb[2], analyzed.alpha)
-                    rgb_val = comp.compile_rgb(mod_r, mod_g, mod_b, is_color_data=True)
-                else:
-                    rgb_val = comp.compile_rgb(*src_rgb, is_color_data=True)
+                    src_rgb = tuple(sat(add(c, analyzed.alpha)) for c in src_rgb)
+                rgb_val = comp.compile_rgb(*src_rgb, is_color_data=True)
                 _wire_rgb_or_value(links, rgb_val, transp.inputs["Color"])
             else:
                 transp.inputs["Color"].default_value = (1.0, 1.0, 1.0, 1.0)
-            links.new(transp.outputs["BSDF"], out_node.inputs["Surface"])
-            return
+            return transp.outputs["BSDF"]
 
         # --- ADDITIVE glow / beam / particle materials ---
         if blend_mode == "ADDITIVE":
-            if bsdf is not None:
-                nodes.remove(bsdf)
             transp = nodes.new("ShaderNodeBsdfTransparent")
-            transp.location = (60, 120)
             transp.inputs["Color"].default_value = (1.0, 1.0, 1.0, 1.0)
 
             emit = nodes.new("ShaderNodeEmission")
-            emit.location = (60, -80)
             src_rgb = analyzed.emission or analyzed.base_color
             if src_rgb is not None:
                 rgb_val = comp.compile_rgb(*src_rgb, is_color_data=True)
@@ -1057,16 +1218,12 @@ class MaterialRegistry:
                 emit.inputs["Strength"].default_value = 1.0
 
             add_sh = nodes.new("ShaderNodeAddShader")
-            add_sh.location = (300, 0)
             links.new(transp.outputs["BSDF"], add_sh.inputs[0])
             links.new(emit.outputs["Emission"], add_sh.inputs[1])
-            links.new(add_sh.outputs["Shader"], out_node.inputs["Surface"])
-            return
+            return add_sh.outputs["Shader"]
 
         # --- Standard Principled BSDF (OPAQUE, ALPHA_TEST, ALPHA_BLEND, GLASS) ---
-        if bsdf is None:
-            bsdf = nodes.new("ShaderNodeBsdfPrincipled")
-            bsdf.location = (220, 0)
+        bsdf = nodes.new("ShaderNodeBsdfPrincipled")
 
         is_glass_mode = analyzed.is_glass and blend_mode == "ALPHA_BLEND"
 
@@ -1088,20 +1245,11 @@ class MaterialRegistry:
             bsdf.inputs["Specular IOR Level"].default_value = 0.6
         elif analyzed.specular_tint is not None:
             # Phong exponent -> roughness: sqrt(2 / (p + 2)), clamped to [0.04, 0.95]
-            rough = max(0.04, min(0.95, math.sqrt(2.0 / (max(analyzed.specular_power, 0.0) + 2.0))))
-            bsdf.inputs["Roughness"].default_value = rough
-            if analyzed.specular_power_expr is not None:
-                from .shader_analysis import add as e_add
-                from .shader_analysis import div as e_div
-                from .shader_analysis import max_e as e_max
-                from .shader_analysis import min_e as e_min
-                from .shader_analysis import unop as e_unop
-
-                p_safe = e_max(analyzed.specular_power_expr, Const(0.0))
-                rough_expr = e_unop("sqrt", e_div(Const(2.0), e_add(p_safe, Const(2.0))))
-                rough_expr = e_min(e_max(rough_expr, Const(0.04)), Const(0.95))
-                rough_val = comp.compile_scalar(rough_expr, "Non-Color")
-                _wire_scalar_or_value(links, rough_val, bsdf.inputs["Roughness"])
+            power = analyzed.specular_power_expr or Const(analyzed.specular_power)
+            rough = unop("sqrt", div(Const(2.0), add(max_e(power, Const(0.0)), Const(2.0))))
+            rough = min_e(max_e(rough, Const(0.04)), Const(0.95))
+            rough_val = comp.compile_scalar(rough, "Non-Color")
+            _wire_scalar_or_value(links, rough_val, bsdf.inputs["Roughness"])
             spec_val = comp.compile_rgb(*analyzed.specular_tint, is_color_data=True)
             _wire_rgb_or_value(links, spec_val, bsdf.inputs["Specular Tint"])
             bsdf.inputs["Specular IOR Level"].default_value = 0.65
@@ -1116,7 +1264,6 @@ class MaterialRegistry:
                 _wire_rgb_or_value(links, refl_val, bsdf.inputs["Coat Tint"])
                 # Scalar coat weight from luminance of reflection color
                 bw = nodes.new("ShaderNodeRGBToBW")
-                bw.location = (0, -240)
                 links.new(refl_val[0], bw.inputs["Color"])
                 links.new(bw.outputs["Val"], bsdf.inputs["Coat Weight"])
             else:
@@ -1130,20 +1277,16 @@ class MaterialRegistry:
 
         # Tangent-space Normal
         if analyzed.normal is not None:
-            from .shader_analysis import add as e_add
-            from .shader_analysis import mul as e_mul
-            from .shader_analysis import neg as e_neg
-
-            nx, ny_dx, nz = analyzed.normal
-            # Convert DX tangent-space vector [-1, 1] -> OpenGL [0, 1] with Y flipped for Blender UV
-            r_n = e_add(e_mul(nx, Const(0.5)), Const(0.5))
-            g_n = e_add(e_mul(e_neg(ny_dx), Const(0.5)), Const(0.5))
-            b_n = e_add(e_mul(nz, Const(0.5)), Const(0.5))
-
-            norm_rgb = comp.compile_rgb(r_n, g_n, b_n, is_color_data=False)
+            # DX tangent-space vector [-1, 1] -> OpenGL color [0, 1], Y flipped for Blender UVs
+            normal = comp.compile_vector(analyzed.normal, "Non-Color")
+            scale, offset = (0.5, -0.5, 0.5), (0.5, 0.5, 0.5)
             nmap = nodes.new("ShaderNodeNormalMap")
-            nmap.location = (20, -340)
-            _wire_rgb_or_value(links, norm_rgb, nmap.inputs["Color"])
+            if normal[0] is not None:
+                color = comp.new_vector_math("MULTIPLY_ADD", normal, (None, scale), (None, offset))
+                links.new(color[0], nmap.inputs["Color"])
+            else:
+                rgb = [v * s + o for v, s, o in zip(normal[1], scale, offset)]
+                nmap.inputs["Color"].default_value = (*rgb, 1.0)
             links.new(nmap.outputs["Normal"], bsdf.inputs["Normal"])
 
         # Alpha (only wired for ALPHA_BLEND or ALPHA_TEST)
@@ -1152,7 +1295,6 @@ class MaterialRegistry:
                 aval = comp.compile_scalar(analyzed.alpha, "Non-Color")
                 clip = nodes.new("ShaderNodeMath")
                 clip.operation = "GREATER_THAN"
-                clip.location = (20, 140)
                 clip.inputs[1].default_value = alpha_threshold if alpha_threshold > 0.0 else 0.5
                 _wire_scalar_or_value(links, aval, clip.inputs[0])
                 links.new(clip.outputs[0], bsdf.inputs["Alpha"])
@@ -1161,14 +1303,7 @@ class MaterialRegistry:
                 aval = comp.compile_scalar(analyzed.alpha, "Non-Color")
                 _wire_scalar_or_value(links, aval, bsdf.inputs["Alpha"])
 
-        links.new(bsdf.outputs["BSDF"], out_node.inputs["Surface"])
-
-    @staticmethod
-    def _expr_add_clamp(a: Expr, b: Expr) -> Expr:
-        from .shader_analysis import add as e_add
-        from .shader_analysis import sat as e_sat
-
-        return e_sat(e_add(a, b))
+        return bsdf.outputs["BSDF"]
 
     def _build_fallback_material(
         self,
