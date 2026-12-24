@@ -158,6 +158,9 @@ class DXHR_PT_main(bpy.types.Panel):
                     abox.label(text="None ticked; importing by Max Animations", icon="INFO")
         if not n_sel:
             abox.prop(props, "anim_max_count")
+        row = abox.row(align=True)
+        row.prop(props, "anim_events")
+        row.prop(props, "anim_root_motion")
 
         lbox = layout.box()
         lbox.label(text="Level Options", icon="OUTLINER_COLLECTION")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import os
 import bpy
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, StringProperty
@@ -14,10 +15,17 @@ from ..importers.animations import (
     import_animations_from_file,
     list_animation_clips,
 )
-from ..importers.levels import LevelImportOptions, import_level_from_db, import_map_from_db
+from ..importers.levels import (
+    LevelImportOptions,
+    LevelImportResult,
+    import_level_from_db,
+    import_map_from_db,
+)
 from ..importers.models import MODEL_PERMUTATION_ITEMS, import_model_from_db, import_standalone_drm_file
 from .preferences import (
     DEFAULT_IMPORT_SCALE,
+    EVENTS_DESCRIPTION,
+    ROOT_MOTION_DESCRIPTION,
     detect_game_path,
     get_addon_prefs,
     get_cached_db,
@@ -30,6 +38,48 @@ def _resolve_operator_scale(operator: bpy.types.Operator, context: bpy.types.Con
     if operator.properties.is_property_set("scale"):
         return float(operator.scale)
     return get_default_scale(context)
+
+
+def _path_in_game(filepath: str, gpath: str) -> str | None:
+    """Path of a file relative to the game directory, or None when it lies elsewhere."""
+    if not gpath:
+        return None
+    try:
+        rel = os.path.relpath(filepath, gpath)
+    except ValueError:  # different drive
+        return None
+    return None if rel == os.pardir or rel.startswith(os.pardir + os.sep) else rel
+
+
+def _report_errors(execute):
+    """Show a missing or invalid DRM as an error message instead of a traceback."""
+
+    @functools.wraps(execute)
+    def wrapper(self, context: bpy.types.Context):
+        try:
+            return execute(self, context)
+        except (FileNotFoundError, ValueError) as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+    return wrapper
+
+
+def _event_summary(actions) -> str:
+    """Tail for the import report: how many of the actions carry events."""
+    with_events = sum(1 for act in actions if "dxhr_events" in act)
+    return f"; {with_events} with events" if with_events else ""
+
+
+def _report_level(operator: bpy.types.Operator, res: LevelImportResult) -> None:
+    msg = (
+        f"Level {res.unit_name}: {res.cell_objects} cells, {res.streamgroup_objects} streamgroup, "
+        f"{res.imf_objects} IMF, {res.interactive_objects} objects"
+    )
+    if res.skipped_meshes:
+        operator.report({"WARNING"}, f"{msg}; skipped {res.skipped_meshes} mesh(es) (see console)")
+    else:
+        operator.report({"INFO"}, msg)
 
 
 MAX_LIST_ENTRIES = 2000
@@ -207,6 +257,7 @@ class DXHR_OT_import_model(bpy.types.Operator, ImportHelper):
             self.scale = get_default_scale(context)
         return super().invoke(context, event)
 
+    @_report_errors
     def execute(self, context: bpy.types.Context):
         gpath = resolve_game_path(context)
         scale = _resolve_operator_scale(self, context)
@@ -236,9 +287,9 @@ class DXHR_OT_import_model(bpy.types.Operator, ImportHelper):
             self.report({"ERROR"}, "Select a valid .drm file")
             return {"CANCELLED"}
 
-        if gpath and self.filepath.lower().startswith(os.path.abspath(gpath).lower()):
+        rel = _path_in_game(self.filepath, gpath)
+        if rel is not None:
             db = get_cached_db(gpath)
-            rel = os.path.relpath(self.filepath, gpath)
             res = import_model_from_db(
                 context,
                 db,
@@ -306,6 +357,7 @@ class DXHR_OT_import_level(bpy.types.Operator, ImportHelper):
             self.scale = get_default_scale(context)
         return super().invoke(context, event)
 
+    @_report_errors
     def execute(self, context: bpy.types.Context):
         gpath = resolve_game_path(context)
         if not gpath:
@@ -315,7 +367,13 @@ class DXHR_OT_import_level(bpy.types.Operator, ImportHelper):
 
         target = self.archive_path
         if not target and self.filepath:
-            target = os.path.relpath(self.filepath, gpath) if self.filepath.lower().startswith(os.path.abspath(gpath).lower()) else os.path.basename(self.filepath)
+            target = _path_in_game(self.filepath, gpath)
+            if target is None:
+                self.report(
+                    {"ERROR"},
+                    "Levels link to other game files; pick a DRM inside the DXHR Game Directory",
+                )
+                return {"CANCELLED"}
         if not target:
             self.report({"ERROR"}, "No level DRM specified")
             return {"CANCELLED"}
@@ -331,10 +389,7 @@ class DXHR_OT_import_level(bpy.types.Operator, ImportHelper):
             import_lods=self.import_lods,
         )
         res = import_level_from_db(context, db, target, opts)
-        self.report(
-            {"INFO"},
-            f"Level {res.unit_name}: {res.cell_objects} cells, {res.streamgroup_objects} streamgroup, {res.imf_objects} IMF, {res.interactive_objects} objects",
-        )
+        _report_level(self, res)
         return {"FINISHED"}
 
 
@@ -353,7 +408,12 @@ class DXHR_OT_import_animation(bpy.types.Operator, ImportHelper):
     )
     max_anims: IntProperty(name="Max Animations", default=10, min=1, max=1000)
     fps: FloatProperty(name="FPS", default=30.0, min=1.0, max=240.0)
+    import_events: BoolProperty(name="Events", description=EVENTS_DESCRIPTION, default=False)
+    import_root_motion: BoolProperty(
+        name="Root Motion & Bounds", description=ROOT_MOTION_DESCRIPTION, default=False
+    )
 
+    @_report_errors
     def execute(self, context: bpy.types.Context):
         arm = context.active_object
         if arm is None or arm.type != "ARMATURE":
@@ -367,14 +427,25 @@ class DXHR_OT_import_animation(bpy.types.Operator, ImportHelper):
                 return {"CANCELLED"}
             db = get_cached_db(gpath)
             acts = import_animations_from_db(
-                db, self.archive_path, arm, max_anims=self.max_anims, fps=self.fps
+                db,
+                self.archive_path,
+                arm,
+                max_anims=self.max_anims,
+                fps=self.fps,
+                import_events=self.import_events,
+                import_root_motion=self.import_root_motion,
             )
         else:
             if not self.filepath or not os.path.isfile(self.filepath):
                 self.report({"ERROR"}, "Select a valid .drm file")
                 return {"CANCELLED"}
             acts = import_animations_from_file(
-                self.filepath, arm, max_anims=self.max_anims, fps=self.fps
+                self.filepath,
+                arm,
+                max_anims=self.max_anims,
+                fps=self.fps,
+                import_events=self.import_events,
+                import_root_motion=self.import_root_motion,
             )
 
         if not acts:
@@ -384,7 +455,7 @@ class DXHR_OT_import_animation(bpy.types.Operator, ImportHelper):
                 "Select an animation library under the Animations category (e.g. animation\\animlibs\\human.drm).",
             )
         else:
-            self.report({"INFO"}, f"Imported {len(acts)} animation action(s) onto {arm.name}")
+            self.report({"INFO"}, f"Imported {len(acts)} animation action(s) onto {arm.name}{_event_summary(acts)}")
         return {"FINISHED"}
 
 
@@ -395,6 +466,7 @@ class DXHR_OT_browser_import(bpy.types.Operator):
 
     mode: StringProperty(default="MODEL")
 
+    @_report_errors
     def execute(self, context: bpy.types.Context):
         props = context.scene.dxhr_props
         if not (0 <= props.filelist_index < len(props.filelist_entries)):
@@ -434,10 +506,7 @@ class DXHR_OT_browser_import(bpy.types.Operator):
             if self.mode == "MAP":
                 return self._import_map(context, db, drm_path, opts)
             res = import_level_from_db(context, db, drm_path, opts)
-            self.report(
-                {"INFO"},
-                f"Level {res.unit_name}: {res.cell_objects} cells, {res.imf_objects} IMF, {res.interactive_objects} objects",
-            )
+            _report_level(self, res)
         elif self.mode == "ANIM":
             arm = context.active_object
             if arm is None or arm.type != "ARMATURE":
@@ -454,6 +523,8 @@ class DXHR_OT_browser_import(bpy.types.Operator):
                 arm,
                 section_ids=ticked or None,
                 max_anims=len(ticked) if ticked else props.anim_max_count,
+                import_events=props.anim_events,
+                import_root_motion=props.anim_root_motion,
             )
             if not acts:
                 self.report(
@@ -462,7 +533,7 @@ class DXHR_OT_browser_import(bpy.types.Operator):
                     "Select an animation library under the Animations category (e.g. animation\\animlibs\\human.drm).",
                 )
             else:
-                self.report({"INFO"}, f"Imported {len(acts)} animation(s) onto {arm.name}")
+                self.report({"INFO"}, f"Imported {len(acts)} animation(s) onto {arm.name}{_event_summary(acts)}")
 
         return {"FINISHED"}
 
@@ -478,9 +549,6 @@ class DXHR_OT_browser_import(bpy.types.Operator):
 
         try:
             res = import_map_from_db(context, db, drm_path, opts, progress=progress)
-        except FileNotFoundError as exc:
-            self.report({"ERROR"}, str(exc))
-            return {"CANCELLED"}
         finally:
             wm.progress_end()
 
@@ -488,8 +556,8 @@ class DXHR_OT_browser_import(bpy.types.Operator):
             f"Map {res.map_name}: {len(res.units)} units, {res.total('cell_objects')} cells, "
             f"{res.total('imf_objects')} IMF, {res.total('interactive_objects')} objects"
         )
-        if res.skipped_meshes:
-            msg += f"; skipped {res.skipped_meshes} unreadable mesh(es)"
+        if skipped := res.total("skipped_meshes"):
+            msg += f"; skipped {skipped} mesh(es) (see console)"
         if res.failed_units:
             names = ", ".join(os.path.basename(p.replace("\\", "/")) for p, _e in res.failed_units)
             self.report({"WARNING"}, f"{msg}; failed units: {names} (see console)")
@@ -507,6 +575,7 @@ class DXHR_OT_list_anim_clips(bpy.types.Operator):
     )
     bl_options = {"REGISTER"}
 
+    @_report_errors
     def execute(self, context: bpy.types.Context):
         props = context.scene.dxhr_props
         if not (0 <= props.filelist_index < len(props.filelist_entries)):
@@ -522,11 +591,7 @@ class DXHR_OT_list_anim_clips(bpy.types.Operator):
         if arm is not None and arm.type != "ARMATURE":
             arm = None
 
-        try:
-            clips = list_animation_clips(db, drm_path, arm)
-        except FileNotFoundError as exc:
-            self.report({"ERROR"}, str(exc))
-            return {"CANCELLED"}
+        clips = list_animation_clips(db, drm_path, arm)
 
         props.anim_clips.clear()
         for base, s_id, keys in clips:

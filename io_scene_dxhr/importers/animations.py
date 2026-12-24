@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import struct
 from collections import deque
@@ -10,8 +11,8 @@ from typing import Any
 
 import bpy
 import numpy as np
-from mathutils import Matrix, Quaternion, Vector
 
+from ..core.anim_events import EVENT_FPS, AnimEvent, EventReader
 from ..core.bigfile import normalize_game_path
 from ..core.drm import DRMDatabase, Reference, Section, read_drm
 from ..core.names import anim_name, anim_path
@@ -19,6 +20,11 @@ from ..core.names import anim_name, anim_path
 _U16 = struct.Struct("<H").unpack_from
 _I16 = struct.Struct("<h").unpack_from
 _F32 = struct.Struct("<f").unpack_from
+
+# A channel whose values all lie within this range is stored as a single key.
+_CONSTANT_TOLERANCE = 1e-6
+
+Vec3 = tuple[float, float, float]
 
 
 @dataclass
@@ -39,6 +45,11 @@ class DecodedAnimation:
     time_per_key: int
     has_subtracted_frame: bool
     channels: list[DecodedChannel]
+    # From the fragment header, in game units and radians.
+    bounds_min: Vec3 = (0.0, 0.0, 0.0)
+    bounds_max: Vec3 = (0.0, 0.0, 0.0)
+    root_delta: Vec3 = (0.0, 0.0, 0.0)
+    root_rotation: Vec3 = (0.0, 0.0, 0.0)
 
 
 def _decode_piecewise_linear(
@@ -61,26 +72,25 @@ def _decode_piecewise_linear(
     else:
         vals = np.frombuffer(val_buf, dtype="<f4", count=num_entries, offset=val_off)
 
-    seg_lens_start = len_off + 6
-    max_segs = max(0, num_entries - 1)
-    seg_lens = len_buf[seg_lens_start : seg_lens_start + max_segs]
+    deltas = np.asarray(vals, dtype=np.float64)
+    lengths = np.frombuffer(
+        len_buf[len_off + 6 : len_off + 6 + num_entries - 1], dtype=np.uint8
+    ).astype(np.float64)
+    n_segs = len(lengths)
+    if n_segs == 0:
+        out.fill(deltas[0])
+        return out
 
-    cur_base = float(vals[0])
-    seg_idx = 0
-    total = 0
+    # The first value is absolute, each later one is the change over its segment.
+    starts = np.concatenate(([0.0], np.cumsum(lengths)))
+    bases = np.cumsum(deltas[: n_segs + 1])
+    slopes = np.zeros(n_segs + 1)  # the extra segment holds the last value
+    np.divide(deltas[1 : n_segs + 1], lengths, out=slopes[:-1], where=lengths > 0)
 
-    for k in range(key_count):
-        while seg_idx < len(seg_lens) and (k - total) > seg_lens[seg_idx]:
-            total += seg_lens[seg_idx]
-            cur_base += float(vals[seg_idx + 1])
-            seg_idx += 1
-
-        if seg_idx < len(seg_lens) and seg_lens[seg_idx] > 0 and (seg_idx + 1) < len(vals):
-            slope = float(vals[seg_idx + 1]) / float(seg_lens[seg_idx])
-            out[k] = cur_base + (k - total) * slope
-        else:
-            out[k] = cur_base
-
+    keys = np.arange(key_count, dtype=np.float64)
+    # A key on a boundary belongs to the segment that ends there.
+    seg = np.searchsorted(starts[1:], keys, side="left")
+    out[:] = bases[seg] + (keys - starts[seg]) * slopes[seg]
     return out
 
 
@@ -101,10 +111,11 @@ def _quat_log_to_wxyz(rot_log: np.ndarray) -> np.ndarray:
         quats[nz, 0] = np.cos(half)
         quats[nz, 1:4] = rot_log[nz] * s[:, None]
 
-    # Enforce shortest-path sign continuity across consecutive keyframes
-    for k in range(1, n):
-        if float(np.dot(quats[k], quats[k - 1])) < 0.0:
-            quats[k] = -quats[k]
+    # q and -q are the same rotation: flip keys so neighbours interpolate the short way
+    if n > 1:
+        flips = np.einsum("ij,ij->i", quats[1:], quats[:-1]) < 0.0
+        if flips.any():
+            quats[1:][np.cumsum(flips) % 2 == 1] *= -1.0
 
     return quats
 
@@ -121,6 +132,7 @@ def decode_anim_fragment(anim_ref: Reference) -> DecodedAnimation | None:
         return None
     seg_count = payload[off + 0x36]
     has_sub = bool(struct.unpack_from("<I", payload, off + 0x40)[0])
+    header = struct.unpack_from("<12f", payload, off)
 
     bone_ids_ref = anim_ref.deref(0x50)
     masks_ref = anim_ref.deref(0x54)
@@ -276,10 +288,69 @@ def decode_anim_fragment(anim_ref: Reference) -> DecodedAnimation | None:
         time_per_key=time_per_key,
         has_subtracted_frame=has_sub,
         channels=channels,
+        bounds_min=header[0:3],
+        bounds_max=header[3:6],
+        root_delta=header[6:9],
+        root_rotation=header[9:12],
     )
 
 
-def _key_rest_pose(fcurves, bone_names, keyed: set[str], frame: float) -> None:
+@dataclass
+class _BoneRest:
+    name: str
+    pivot: np.ndarray  # parent-space head position, scaled
+    rot: np.ndarray  # 3x3 armature-space rest rotation
+    inv: np.ndarray  # inverse of the 3x3 rest matrix
+
+
+class _Rig:
+    """Rest data of an imported armature, read once per import."""
+
+    def __init__(self, armature_obj: bpy.types.Object) -> None:
+        arm_data: bpy.types.Armature = armature_obj.data
+        self.scale = float(arm_data.get("dxhr_scale", 1.0))
+        self.by_id: dict[int, _BoneRest] = {}
+        self.by_index: dict[int, _BoneRest] = {}
+        for bone in arm_data.bones:
+            rest = bone.matrix_local.to_3x3()
+            info = _BoneRest(
+                name=bone.name,
+                pivot=np.array(bone.get("dxhr_pivot", (0.0, 0.0, 0.0))[:], dtype=np.float64),
+                rot=np.array(rest.to_quaternion().to_matrix(), dtype=np.float64),
+                inv=np.array(rest.inverted(), dtype=np.float64),
+            )
+            bone_id = int(bone.get("dxhr_bone_id", -1))
+            bone_index = int(bone.get("dxhr_bone_index", -1))
+            if bone_id >= 0:
+                self.by_id[bone_id] = info
+            if bone_index >= 0:
+                self.by_index[bone_index] = info
+
+    def bone_for(self, channel_index: int, bone_id: int) -> _BoneRest | None:
+        # Channels are matched by position only on armatures without any bone IDs.
+        return self.by_id.get(bone_id) if self.by_id else self.by_index.get(channel_index)
+
+    @property
+    def animatable(self) -> list[_BoneRest]:
+        return list((self.by_id or self.by_index).values())
+
+
+def _new_curves(fcurves, path: str, frames: np.ndarray, values: np.ndarray) -> None:
+    """Create one F-Curve per column of `values`; an unchanging property gets one key."""
+    if len(values) > 1 and (np.ptp(values, axis=0) <= _CONSTANT_TOLERANCE).all():
+        values = values[:1]
+    n = len(values)
+    co = np.empty(n * 2, dtype=np.float32)
+    co[0::2] = frames[:n]
+    for comp in range(values.shape[1]):
+        co[1::2] = values[:, comp]
+        points = (fc := fcurves.new(path, index=comp)).keyframe_points
+        points.add(n)
+        points.foreach_set("co", co)
+        fc.update()
+
+
+def _key_rest_pose(fcurves, bone_names, keyed: set[str], frames: np.ndarray) -> None:
     """Add one rest-pose key for each bone rotation/location path not in `keyed`.
 
     Blender leaves unkeyed pose channels as they are when the active action
@@ -287,17 +358,12 @@ def _key_rest_pose(fcurves, bone_names, keyed: set[str], frame: float) -> None:
     """
     for name in bone_names:
         for prop, rest in (
-            ("rotation_quaternion", (1.0, 0.0, 0.0, 0.0)),
-            ("location", (0.0, 0.0, 0.0)),
+            ("rotation_quaternion", np.array([[1.0, 0.0, 0.0, 0.0]])),
+            ("location", np.zeros((1, 3))),
         ):
             path = f'pose.bones["{name}"].{prop}'
-            if path in keyed:
-                continue
-            for comp, value in enumerate(rest):
-                fc = fcurves.new(path, index=comp)
-                fc.keyframe_points.add(1)
-                fc.keyframe_points.foreach_set("co", (frame, value))
-                fc.update()
+            if path not in keyed:
+                _new_curves(fcurves, path, frames, rest)
 
 
 def apply_animation_to_armature(
@@ -307,26 +373,11 @@ def apply_animation_to_armature(
     *,
     fps: float = 30.0,
     assign_action: bool = True,
+    rig: _Rig | None = None,
 ) -> bpy.types.Action:
     """Create a Blender 5.2 Layered Action + Slot and populate F-Curves via foreach_set."""
-    arm_data: bpy.types.Armature = armature_obj.data
-    scale = float(arm_data.get("dxhr_scale", 1.0))
-
-    # Build bone_id -> (bone_name, pivot_vec, rest_rot_mat3, rest_rot_quat)
-    id_to_bone: dict[int, tuple[str, Vector, Matrix, Quaternion]] = {}
-    idx_to_bone: dict[int, tuple[str, Vector, Matrix, Quaternion]] = {}
-    for bone in arm_data.bones:
-        b_idx = int(bone.get("dxhr_bone_index", -1))
-        b_id = int(bone.get("dxhr_bone_id", -1))
-        raw_piv = bone.get("dxhr_pivot", (0.0, 0.0, 0.0))
-        piv = Vector((raw_piv[0], raw_piv[1], raw_piv[2]))
-        rest_mat3 = bone.matrix_local.to_3x3()
-        rest_q = rest_mat3.to_quaternion()
-        info = (bone.name, piv, rest_mat3, rest_q)
-        if b_id >= 0:
-            id_to_bone[b_id] = info
-        if b_idx >= 0:
-            idx_to_bone[b_idx] = info
+    if rig is None:
+        rig = _Rig(armature_obj)
 
     action = bpy.data.actions.new(action_name)
     slot = action.slots.new(id_type="OBJECT", name=armature_obj.name)
@@ -341,75 +392,35 @@ def apply_animation_to_armature(
 
     keyed_paths: set[str] = set()
     for ch_idx, ch in enumerate(anim.channels):
-        target = id_to_bone.get(ch.bone_id)
-        if target is None and not id_to_bone:
-            target = idx_to_bone.get(ch_idx)
-        if target is None:
+        bone = rig.bone_for(ch_idx, ch.bone_id)
+        if bone is None:
             continue
 
-        bone_name, piv, rest_mat3, rest_q = target
-        rest_q_inv = rest_q.inverted()
-        rest_inv3 = rest_mat3.inverted()
-
-        # Convert CDC parent-space quaternion q_cdc to Blender pose-bone local space:
-        # q_basis = rest_q_inv * q_cdc * rest_q
-        q_basis = np.empty((anim.key_count, 4), dtype=np.float32)
-        for k in range(anim.key_count):
-            q_cdc = Quaternion(ch.rot_quats[k])
-            qb = rest_q_inv @ q_cdc @ rest_q
-            q_basis[k] = (qb.w, qb.x, qb.y, qb.z)
-            if k > 0 and float(np.dot(q_basis[k], q_basis[k - 1])) < 0.0:
-                q_basis[k] = -q_basis[k]
-
-        dp_rot = f'pose.bones["{bone_name}"].rotation_quaternion'
+        # Parent-space rotation q to pose-bone space: rest^-1 * q * rest, which
+        # keeps w and turns the vector part by the inverse rest rotation.
+        q_basis = ch.rot_quats.copy()
+        q_basis[:, 1:] = ch.rot_quats[:, 1:] @ bone.rot
+        dp_rot = f'pose.bones["{bone.name}"].rotation_quaternion'
         keyed_paths.add(dp_rot)
-        for comp in range(4):
-            fc = fcurves.new(dp_rot, index=comp)
-            fc.keyframe_points.add(anim.key_count)
-            co = np.empty(anim.key_count * 2, dtype=np.float32)
-            co[0::2] = frames_np
-            co[1::2] = q_basis[:, comp]
-            fc.keyframe_points.foreach_set("co", co)
-            fc.update()
+        _new_curves(fcurves, dp_rot, frames_np, q_basis)
 
         if ch.has_trans:
-            tmask = ch.trans_mask if ch.trans_mask else 0x7
-            loc_basis = np.empty((anim.key_count, 3), dtype=np.float32)
-            for k in range(anim.key_count):
-                if anim.has_subtracted_frame:
-                    delta = Vector((
-                        ch.trans[k, 0] * scale if (tmask & 1) else 0.0,
-                        ch.trans[k, 1] * scale if (tmask & 2) else 0.0,
-                        ch.trans[k, 2] * scale if (tmask & 4) else 0.0,
-                    ))
-                else:
-                    delta = Vector((
-                        (ch.trans[k, 0] * scale - piv[0]) if (tmask & 1) else 0.0,
-                        (ch.trans[k, 1] * scale - piv[1]) if (tmask & 2) else 0.0,
-                        (ch.trans[k, 2] * scale - piv[2]) if (tmask & 4) else 0.0,
-                    ))
-                lb = rest_inv3 @ delta
-                loc_basis[k] = (lb.x, lb.y, lb.z)
-
-            dp_loc = f'pose.bones["{bone_name}"].location'
+            delta = ch.trans.astype(np.float64) * rig.scale
+            if not anim.has_subtracted_frame:
+                delta -= bone.pivot
+            for axis in range(3):
+                if not ch.trans_mask & (1 << axis):
+                    delta[:, axis] = 0.0
+            dp_loc = f'pose.bones["{bone.name}"].location'
             keyed_paths.add(dp_loc)
-            for comp in range(3):
-                fc = fcurves.new(dp_loc, index=comp)
-                fc.keyframe_points.add(anim.key_count)
-                co = np.empty(anim.key_count * 2, dtype=np.float32)
-                co[0::2] = frames_np
-                co[1::2] = loc_basis[:, comp]
-                fc.keyframe_points.foreach_set("co", co)
-                fc.update()
+            _new_curves(fcurves, dp_loc, frames_np, delta @ bone.inv.T)
 
-    animatable = id_to_bone or idx_to_bone
-    _key_rest_pose(
-        fcurves, [info[0] for info in animatable.values()], keyed_paths, float(frames_np[0])
-    )
+    _key_rest_pose(fcurves, [bone.name for bone in rig.animatable], keyed_paths, frames_np)
 
     # Ensure pose bones use QUATERNION rotation mode
     for pb in armature_obj.pose.bones:
-        pb.rotation_mode = "QUATERNION"
+        if pb.rotation_mode != "QUATERNION":
+            pb.rotation_mode = "QUATERNION"
 
     # Manual frame range so the clip length survives NLA use and export, and a
     # fake user so actions not assigned to the armature are kept on save.
@@ -434,6 +445,31 @@ def apply_animation_to_armature(
     return action
 
 
+def _add_event_markers(action: bpy.types.Action, events: list[AnimEvent], fps: float) -> None:
+    """Add clip events as pose markers, and all of them as JSON in ``dxhr_events``.
+
+    Events after the last frame (leftovers in the game data, or timers on
+    single-frame poses) are only in the JSON.
+    """
+    if not events:
+        return
+    records = []
+    for event in events:
+        frame = 1.0 + event.frame * fps / EVENT_FPS
+        records.append(event.as_dict() | {"blender_frame": round(frame, 3)})
+        if frame <= action.frame_end + 0.5:
+            action.pose_markers.new(event.label).frame = int(round(frame))
+    action["dxhr_events"] = json.dumps(records)
+
+
+def _add_root_motion(action: bpy.types.Action, anim: DecodedAnimation, scale: float) -> None:
+    """Store the clip's root motion and bounding box as custom properties."""
+    action["dxhr_root_delta"] = [v * scale for v in anim.root_delta]
+    action["dxhr_root_rotation"] = list(anim.root_rotation)
+    action["dxhr_bounds_min"] = [v * scale for v in anim.bounds_min]
+    action["dxhr_bounds_max"] = [v * scale for v in anim.bounds_max]
+
+
 def clip_name(drm_base: str, section_id: int) -> str:
     """Game name of a clip (from the bundled animlist), else ``<drm>_0x<id>``."""
     return anim_name(section_id) or f"{drm_base}_0x{section_id:04x}"
@@ -448,6 +484,22 @@ def list_animations_in_drm(sections) -> list[tuple[int, int, int, int]]:
             seg_cnt = sec.payload[0x36]
             out.append((sec.index, sec.s_id, key_cnt, seg_cnt))
     return out
+
+
+@dataclass(frozen=True)
+class _AnimSource:
+    """A DRM holding AnimFragments."""
+
+    path: str
+    sections: Any
+    root: int | None
+
+    @property
+    def base(self) -> str:
+        return os.path.splitext(os.path.basename(self.path.replace("\\", "/")))[0]
+
+    def candidates(self) -> list[tuple[_AnimSource, Section]]:
+        return [(self, sec) for sec in self.sections if sec.typeid == 2]
 
 
 def _normalize_dep_drm(dep: str) -> str:
@@ -470,22 +522,22 @@ def _should_skip_anim_dep(dep: str) -> bool:
 
 def _find_animation_drms(
     db: DRMDatabase, start_drm_path: str, *, raise_if_missing_root: bool = False
-) -> list[tuple[str, Any]]:
+) -> list[_AnimSource]:
     """Find AnimFragment-bearing DRMs starting at start_drm_path or via transitive drm_deps."""
     start_canon = _normalize_dep_drm(start_drm_path)
-    sections, _root, extra = db.load(start_canon, load_dependencies=False)
+    sections, root, extra = db.load(start_canon, load_dependencies=False)
     if sections is None:
         if raise_if_missing_root:
             raise FileNotFoundError(f"Could not load animation DRM: {start_drm_path}")
         return []
 
     if any(sec.typeid == 2 for sec in sections):
-        return [(start_canon, sections)]
+        return [_AnimSource(start_canon, sections, root)]
 
     if extra is None:
         return []
 
-    results: list[tuple[str, Any]] = []
+    results: list[_AnimSource] = []
     visited: set[str] = {start_canon}
     queue: deque[str] = deque()
     for dep in extra.iter_drm_dependencies():
@@ -497,11 +549,11 @@ def _find_animation_drms(
         if cur in visited:
             continue
         visited.add(cur)
-        cur_secs, _r, cur_ext = db.load(cur, load_dependencies=False)
+        cur_secs, cur_root, cur_ext = db.load(cur, load_dependencies=False)
         if cur_secs is None:
             continue
         if any(sec.typeid == 2 for sec in cur_secs):
-            results.append((cur, cur_secs))
+            results.append(_AnimSource(cur, cur_secs, cur_root))
         if cur_ext is not None:
             for dep in cur_ext.iter_drm_dependencies():
                 if not _should_skip_anim_dep(dep):
@@ -512,13 +564,8 @@ def _find_animation_drms(
     return results
 
 
-def _anim_matches_armature(armature_obj: bpy.types.Object, anim: DecodedAnimation) -> bool:
-    """Return True if the decoded animation targets this armature with non-empty motion."""
-    arm_bone_ids = {
-        int(b.get("dxhr_bone_id", -1))
-        for b in armature_obj.data.bones
-        if int(b.get("dxhr_bone_id", -1)) >= 0
-    }
+def _anim_matches_armature(arm_bone_ids, anim: DecodedAnimation) -> bool:
+    """Return True if the decoded animation targets these bones with non-empty motion."""
     if not arm_bone_ids:
         return True
 
@@ -547,14 +594,48 @@ def _section_key_count(sec: Section) -> int:
     return _U16(sec.payload, 0x32)[0] if len(sec.payload) >= 0x34 else 0
 
 
+def _clip_events(readers: list[EventReader], anim_id: int) -> list[AnimEvent]:
+    """Events from the first animation table that has a list for the clip."""
+    for reader in readers:
+        if events := reader.events(anim_id):
+            return events
+    return []
+
+
+def _event_readers(
+    source: _AnimSource, db: DRMDatabase | None, context_drms: list[str]
+) -> list[EventReader]:
+    """Readers to ask for the events of a source's clips, most specific first.
+
+    A character's own table wins over the shared animlib's. The character DRM
+    also holds the footstep sounds that events in an animlib only refer to.
+    """
+    if db is None:
+        return [EventReader(source.sections, source.root)]
+    names = db.get_object_list()
+    readers: list[EventReader] = []
+    context: list[Section] = []
+    for path in dict.fromkeys(_normalize_dep_drm(p) for p in context_drms if p):
+        sections, root, _extra = db.load(path)
+        if sections is not None and path != source.path:
+            readers.append(EventReader(sections, root, names))
+            context.extend(sections)
+    readers.append(EventReader(source.sections, source.root, names, extra_sections=context))
+    return readers
+
+
 def _import_candidates(
     armature_obj: bpy.types.Object,
-    candidates: list[tuple[str, Any, Section]],
+    candidates: list[tuple[_AnimSource, Section]],
     *,
     max_anims: int,
     fps: float,
+    import_events: bool = False,
+    import_root_motion: bool = False,
+    db: DRMDatabase | None = None,
+    drm_path: str = "",
 ) -> list[bpy.types.Action]:
-    """Decode and apply (drm_base, sections, section) candidates onto the armature.
+    """Decode and apply (source, section) candidates onto the armature.
 
     Multi-key clips are imported before single-frame poses, so bind poses do not
     use up max_anims, and the first multi-key clip becomes the active action.
@@ -562,28 +643,38 @@ def _import_candidates(
     DRM is arbitrary (Jensen's starts with his death clips).
     The scene frame range is set to the active action's range.
     """
-    ordered = sorted(candidates, key=lambda c: (_section_key_count(c[2]) <= 1, c[2].s_id))
+    ordered = sorted(candidates, key=lambda c: (_section_key_count(c[1]) <= 1, c[1].s_id))
     actions: list[bpy.types.Action] = []
     assigned: bpy.types.Action | None = None
     seen: set[int] = set()
+    rig = _Rig(armature_obj)
+    context_drms = [str(armature_obj.get("dxhr_source_drm", "")).strip(), drm_path]
+    readers: dict[str, list[EventReader]] = {}
 
-    for base, sections, sec in ordered:
+    for source, sec in ordered:
         if sec.s_id in seen:
             continue
-        anim = decode_anim_fragment(Reference(sections, sec, 0))
+        anim = decode_anim_fragment(Reference(source.sections, sec, 0))
         if anim is None or not anim.channels:
             continue
-        if not _anim_matches_armature(armature_obj, anim):
+        if not _anim_matches_armature(rig.by_id, anim):
             continue
         seen.add(sec.s_id)
 
         act = apply_animation_to_armature(
             armature_obj,
             anim,
-            clip_name(base, sec.s_id),
+            clip_name(source.base, sec.s_id),
             fps=fps,
             assign_action=assigned is None,
+            rig=rig,
         )
+        if import_events:
+            if source.path not in readers:
+                readers[source.path] = _event_readers(source, db, context_drms)
+            _add_event_markers(act, _clip_events(readers[source.path], sec.s_id), fps)
+        if import_root_motion:
+            _add_root_motion(act, anim, rig.scale)
         if assigned is None:
             assigned = act
         actions.append(act)
@@ -665,18 +756,33 @@ def import_animations_from_db(
     section_ids: set[int] | None = None,
     max_anims: int = 20,
     fps: float = 30.0,
+    import_events: bool = False,
+    import_root_motion: bool = False,
 ) -> list[bpy.types.Action]:
-    """Import AnimFragment sections from a DRM (or its linked animlibs) onto an Armature."""
+    """Import AnimFragment sections from a DRM (or its linked animlibs) onto an Armature.
+
+    import_events adds the clips' sounds, prop attachments and gameplay triggers as
+    pose markers; import_root_motion stores root motion and bounds as custom properties.
+    """
     candidates = _collect_db_candidates(db, drm_path, armature_obj)
     if section_ids is not None:
-        candidates = [c for c in candidates if c[2].s_id in section_ids]
-    return _import_candidates(armature_obj, candidates, max_anims=max_anims, fps=fps)
+        candidates = [c for c in candidates if c[1].s_id in section_ids]
+    return _import_candidates(
+        armature_obj,
+        candidates,
+        max_anims=max_anims,
+        fps=fps,
+        import_events=import_events,
+        import_root_motion=import_root_motion,
+        db=db,
+        drm_path=drm_path,
+    )
 
 
 def _collect_db_candidates(
     db: DRMDatabase, drm_path: str, armature_obj: bpy.types.Object | None
-) -> list[tuple[str, Any, Section]]:
-    """Return (drm_base, sections, section) for every AnimFragment reachable from drm_path.
+) -> list[tuple[_AnimSource, Section]]:
+    """Return (source, section) for every AnimFragment reachable from drm_path.
 
     Falls back to the armature's source DRM when drm_path leads to no animations.
     """
@@ -686,13 +792,7 @@ def _collect_db_candidates(
         if src_drm and _normalize_dep_drm(src_drm) != _normalize_dep_drm(drm_path):
             anim_sources = _find_animation_drms(db, src_drm, raise_if_missing_root=False)
 
-    candidates: list[tuple[str, Any, Section]] = []
-    for src_path, src_sections in anim_sources:
-        base = os.path.splitext(os.path.basename(src_path.replace("\\", "/")))[0]
-        for sec in src_sections:
-            if sec.typeid == 2:
-                candidates.append((base, src_sections, sec))
-    return candidates
+    return [c for source in anim_sources for c in source.candidates()]
 
 
 def list_animation_clips(
@@ -704,11 +804,11 @@ def list_animation_clips(
     """
     seen: set[int] = set()
     out: list[tuple[str, int, int]] = []
-    for base, _sections, sec in _collect_db_candidates(db, drm_path, armature_obj):
+    for source, sec in _collect_db_candidates(db, drm_path, armature_obj):
         if sec.s_id in seen:
             continue
         seen.add(sec.s_id)
-        out.append((base, sec.s_id, _section_key_count(sec)))
+        out.append((source.base, sec.s_id, _section_key_count(sec)))
     out.sort(key=lambda c: c[1])
     return out
 
@@ -719,14 +819,21 @@ def import_animations_from_file(
     *,
     max_anims: int = 20,
     fps: float = 30.0,
+    import_events: bool = False,
+    import_root_motion: bool = False,
 ) -> list[bpy.types.Action]:
     """Import AnimFragment sections from a standalone .drm file on disk."""
     with open(filepath, "rb") as f:
         data = f.read()
-    sections, _root, _extra = read_drm(data)
+    sections, root, _extra = read_drm(data)
     if not sections:
         raise ValueError(f"Invalid DRM file: {filepath}")
 
-    base = os.path.splitext(os.path.basename(filepath))[0]
-    candidates = [(base, sections, sec) for sec in sections if sec.typeid == 2]
-    return _import_candidates(armature_obj, candidates, max_anims=max_anims, fps=fps)
+    return _import_candidates(
+        armature_obj,
+        _AnimSource(filepath, sections, root).candidates(),
+        max_anims=max_anims,
+        fps=fps,
+        import_events=import_events,
+        import_root_motion=import_root_motion,
+    )

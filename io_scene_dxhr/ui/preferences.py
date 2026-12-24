@@ -18,6 +18,15 @@ from ..importers.models import MODEL_PERMUTATION_ITEMS
 
 DEFAULT_IMPORT_SCALE = 0.003
 
+EVENTS_DESCRIPTION = (
+    "Add each clip's sounds, prop attachments and gameplay triggers (the game's version of "
+    "Unreal AnimNotifies) as pose markers on the action, and as JSON in its dxhr_events property"
+)
+ROOT_MOTION_DESCRIPTION = (
+    "Store each clip's root motion (translation and rotation) and bounding box as custom "
+    "properties on the action"
+)
+
 
 def get_addon_prefs(context: bpy.types.Context | None = None) -> DXHRPreferences | None:
     ctx = context or bpy.context
@@ -290,6 +299,16 @@ class DXHRSceneProperties(bpy.types.PropertyGroup):
         default=10,
         min=1,
         max=1000,
+    )
+    anim_events: BoolProperty(
+        name="Events",
+        description=EVENTS_DESCRIPTION,
+        default=False,
+    )
+    anim_root_motion: BoolProperty(
+        name="Root Motion & Bounds",
+        description=ROOT_MOTION_DESCRIPTION,
+        default=False,
     )
     anim_clips: CollectionProperty(type=DXHRAnimClip)
     anim_clips_index: IntProperty(name="Active Clip", default=0)

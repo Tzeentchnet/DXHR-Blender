@@ -56,6 +56,7 @@ class LevelImportResult:
     imf_objects: int = 0
     interactive_objects: int = 0
     collision_objects: int = 0
+    skipped_meshes: int = 0
 
 
 @dataclass
@@ -68,7 +69,6 @@ class LevelImportCache:
     # Keyed by lowercase DRM path or ("ref", drm_id, s_id, section index) -> list[bpy.types.Mesh]
     mesh_cache: dict[object, list[bpy.types.Mesh]] = field(default_factory=dict)
     loaded_streamgroups: set[str] = field(default_factory=set)
-    skipped_meshes: int = 0
 
     def __post_init__(self) -> None:
         if self.mat_reg is None:
@@ -151,7 +151,7 @@ def import_level_from_db(
     """Import a DXHR unit/level DRM (and optionally its streamgroups, IMFs, objects, collision).
 
     Pass a shared `cache` to reuse textures, materials and meshes across several units.
-    A mesh that fails to build is skipped (counted in `cache.skipped_meshes`).
+    A mesh that fails to build is skipped, logged and counted in `skipped_meshes`.
     """
     opts = options or LevelImportOptions()
     cache = cache or LevelImportCache()
@@ -176,20 +176,26 @@ def import_level_from_db(
 
     mesh_cache = cache.mesh_cache
 
+    def skip(label: str, detail: str) -> None:
+        result.skipped_meshes += 1
+        print(f"DXHR: skipped {label} in {unit_name}: {detail}")
+
     def safe_build(label: str, build: Callable[[], list]) -> list:
         try:
             return build()
+        except FileNotFoundError as exc:
+            skip(label, str(exc))
         except Exception:
-            cache.skipped_meshes += 1
-            print(f"DXHR: skipped {label} in {unit_name}:\n{traceback.format_exc()}")
-            return []
+            skip(label, f"\n{traceback.format_exc()}")
+        return []
 
     def get_meshes_for_path(drm_path: str) -> list[bpy.types.Mesh]:
         key = drm_path.lower()
         if key in mesh_cache:
             return mesh_cache[key]
-        try:
-            res = import_model_from_db(
+        meshes = safe_build(
+            drm_path,
+            lambda: import_model_from_db(
                 context,
                 db,
                 drm_path,
@@ -200,12 +206,10 @@ def import_level_from_db(
                 import_skeleton=False,
                 instantiate=False,
                 model_permutations="PRIMARY_ONLY",
-            )
-            mesh_cache[key] = res.meshes
-            return res.meshes
-        except Exception:
-            mesh_cache[key] = []
-            return []
+            ).meshes,
+        )
+        mesh_cache[key] = meshes
+        return meshes
 
     def get_meshes_for_ref(ref: Reference) -> list[bpy.types.Mesh]:
         key = ("ref", getattr(ref.sections, "drm_id", None), ref.section.s_id, ref.section.index)
@@ -341,8 +345,7 @@ def import_level_from_db(
                         scale=opts.scale,
                     )
                 except Exception:
-                    cache.skipped_meshes += 1
-                    print(f"DXHR: skipped collision mesh {i} in {unit_name}:\n{traceback.format_exc()}")
+                    skip(f"collision mesh {i}", f"\n{traceback.format_exc()}")
                     continue
                 if obj is not None:
                     obj.matrix_world = _cdc_matrix_to_blender(mat16, opts.scale)
@@ -543,7 +546,6 @@ class MapImportResult:
     map_name: str
     units: list[LevelImportResult] = field(default_factory=list)
     failed_units: list[tuple[str, str]] = field(default_factory=list)
-    skipped_meshes: int = 0
 
     def total(self, attr: str) -> int:
         return sum(getattr(u, attr) for u in self.units)
@@ -584,6 +586,5 @@ def import_map_from_db(
     if progress is not None:
         progress(len(units), len(units), "")
 
-    result.skipped_meshes = cache.skipped_meshes
     context.view_layer.update()
     return result
